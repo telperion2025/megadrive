@@ -49,6 +49,10 @@ begin
   FButtons[1] := [];
   FButtons[2] := [];
   try
+    { Graphics drivers are C code and expect floating-point traps to be off;
+      Free Pascal turns them on, which crashes window creation. }
+    SetExceptionMask([exInvalidOp, exDenormalized, exZeroDivide, exOverflow,
+      exUnderflow, exPrecision]);
     if not LoadSDL2(Error) then raise Exception.Create(Error);
     InitFlags := SDL_INIT_VIDEO or SDL_INIT_EVENTS or SDL_INIT_TIMER;
     if not FNoAudio then InitFlags := InitFlags or SDL_INIT_AUDIO;
