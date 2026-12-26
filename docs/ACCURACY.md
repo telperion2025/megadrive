@@ -96,3 +96,12 @@ cross-version or cross-architecture format.
 registers, DMA, controllers, sound generation, CLI capture, and save-state round
 trips. `make smoke-sdl` verifies the frontend with dummy drivers. These tests do
 not replace per-game testing, logic-analyzer traces, or hardware A/B comparison.
+
+## Homebrew check
+
+All 61 games in the freely distributed
+[retrobrews/md-games](https://github.com/retrobrews/md-games) collection load
+and draw a picture, with Start, A and Right pressed at intervals. Pictures were
+looked over by eye at one moment each, not compared with hardware or another
+emulator, and sound was only checked for being present. The ROMs are not
+included here. No commercial game has been tested.

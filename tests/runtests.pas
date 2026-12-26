@@ -850,6 +850,22 @@ begin
   end;
 end;
 
+procedure TestHVCounter;
+var
+  V: TMegadriveVDP;
+begin
+  V := NewScreen;
+  V.Advance(VDP_HBLANK_END);
+  Check(V.ReadHV = 0, 'HV counter at the first pixel');
+  V.Advance(VDP_LINE_CYCLES - 1);
+  Check(V.ReadHV = $01FF, 'H counter ends at $FF');
+  V.Advance(1 + 233 * VDP_LINE_CYCLES);
+  Check(V.ReadHV = $EA00, 'V counter before its NTSC jump');
+  V.Advance(VDP_LINE_CYCLES);
+  Check(V.ReadHV = $E500, 'V counter after its NTSC jump');
+  V.Free;
+end;
+
 procedure TestSaveState;
 var
   Data: TBytes;
@@ -930,6 +946,7 @@ begin
   Run('damaged state', @TestDamagedState);
   Run('interrupt program', @TestInterruptProgram);
   Run('H32 capture', @TestNarrowCapture);
+  Run('HV counter', @TestHVCounter);
   Run('save state', @TestSaveState);
   if Failures = 0 then WriteLn(Format('runtests: all %d checks passed', [Checks]))
   else

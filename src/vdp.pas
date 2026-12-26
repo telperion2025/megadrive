@@ -256,21 +256,24 @@ begin
   V := FLine;
   Limit := 234;
   if PAL then Limit := 258;
-  if (FRegs[1] and 8) <> 0 then Inc(Limit, 32);
+  if (FRegs[1] and 8) <> 0 then
+    if PAL then Limit := 266
+    else Limit := FLines;
   if V > Limit then Dec(V, FLines - 256);
-  H := FLineCycle;
-  if (FRegs[12] and $81) <> 0 then
+  { H counts pairs of pixels from the start of active display and jumps
+    during blanking so that it ends the line at $FF. }
+  H := (FLineCycle + VDP_LINE_CYCLES - VDP_HBLANK_END) mod VDP_LINE_CYCLES;
+  if FWidth = 320 then
   begin
     H := H * 210 div VDP_LINE_CYCLES;
-    if H > $B6 then Dec(H, $B6 - $93);
-    Result := (Word(V and $FF) shl 8) or (H and $FF);
+    if H > $B6 then Inc(H, 256 - 210);
   end
   else
   begin
     H := H * 171 div VDP_LINE_CYCLES;
-    if H > $EA then Dec(H, $EA - $E3);
-    Result := (Word(V and $FF) shl 8) or (H and $FF);
+    if H > $93 then Inc(H, 256 - 171);
   end;
+  Result := (Word(V and $FF) shl 8) or (H and $FF);
 end;
 
 function TMegadriveVDP.DMALength: Cardinal;
