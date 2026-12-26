@@ -4,7 +4,7 @@ SRC := src
 BUILD := build
 PASCAL = mkdir -p $(BUILD)/units/$(notdir $@) && $(FPC) $(FPCFLAGS) -Fu$(SRC) -FU$(BUILD)/units/$(notdir $@) -FE$(BUILD)/units/$(notdir $@) $< && mv -f $(BUILD)/units/$(notdir $@)/$(notdir $@) $@
 
-.PHONY: all check smoke smoke-sdl clean
+.PHONY: all check smoke smoke-sdl smoke-window clean
 all: $(BUILD)/megadrive $(BUILD)/runtests $(BUILD)/mkbootrom
 
 $(BUILD):
@@ -47,6 +47,11 @@ smoke-sdl: all
 	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy $(BUILD)/megadrive --window --frames 2 --scale 1 --no-sram --wav $(BUILD)/smoke-sdl.wav $(BUILD)/smoke.bin
 	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=invalid $(BUILD)/megadrive --window --frames 1 --scale 1 --no-audio --no-sram $(BUILD)/smoke.bin
 	test -s $(BUILD)/smoke-sdl.wav
+
+# A real window through a virtual X server; the dummy driver skips the graphics driver.
+smoke-window: all
+	$(BUILD)/mkbootrom $(BUILD)/smoke.bin
+	SDL_AUDIODRIVER=dummy xvfb-run -a $(BUILD)/megadrive --window --frames 30 --no-sram $(BUILD)/smoke.bin
 
 clean:
 	rm -rf $(BUILD)

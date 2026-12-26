@@ -30,6 +30,7 @@ type
     SampleFrames: Integer;
     constructor Create;
     procedure Reset(MasterClock: Integer);
+    procedure ResetFM;
     procedure ClearSamples;
     procedure Advance(Target: Int64);
     procedure WriteYM(Address: Cardinal; Value: Byte);
@@ -81,6 +82,11 @@ begin
   SampleFrames := 0;
 end;
 
+procedure TMegadriveAudio.ResetFM;
+begin
+  FMInitialise(FM);
+end;
+
 procedure TMegadriveAudio.ClearSamples;
 begin
   SampleFrames := 0;
@@ -115,7 +121,8 @@ begin
     Delta := Next - FAudioTime;
     FAreaLeft := FAreaLeft + (FFMLeft + FPSG) * Delta;
     FAreaRight := FAreaRight + (FFMRight + FPSG) * Delta;
-    if Delta >= 7 then FMAdvanceBusy(FM, Delta div 7);
+    if Next div 7 > FAudioTime div 7 then
+      FMAdvanceBusy(FM, Next div 7 - FAudioTime div 7);
     FAudioTime := Next;
     if Next = FNextFM then
     begin

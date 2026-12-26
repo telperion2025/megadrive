@@ -16,7 +16,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y fp-compiler make libsdl2-dev
+          sudo apt-get install -y fp-compiler make libsdl2-dev xvfb
 
       - name: Clean build artifacts
         run: make clean
@@ -29,3 +29,6 @@ jobs:
 
       - name: Run SDL smoke tests
         run: make smoke-sdl
+
+      - name: Run window smoke test
+        run: make smoke-window

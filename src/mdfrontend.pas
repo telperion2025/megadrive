@@ -5,7 +5,7 @@ unit mdfrontend;
 interface
 
 uses
-  SysUtils, Math, machine, input, audio, sdl2lib;
+  SysUtils, Math, machine, vdp, input, audio, sdl2lib;
 
 type
   TMDFrontendAction = (faNone, faQuit, faSaveState, faLoadState, faReset);
@@ -20,6 +20,7 @@ type
     FInitialized, FNoAudio, FFullscreen: Boolean;
     FScale, FTextureWidth, FTextureHeight: Integer;
     FButtons: array[1..2] of TMDButtons;
+    FNextFrame: Double;
     procedure Release;
     procedure ApplyInput;
     procedure HandleKey(Scancode: LongInt; IsDown: Boolean; var Action: TMDFrontendAction);
@@ -48,6 +49,10 @@ begin
   FButtons[1] := [];
   FButtons[2] := [];
   try
+    { Graphics drivers are C code and expect floating-point traps to be off;
+      Free Pascal turns them on, which crashes window creation. }
+    SetExceptionMask([exInvalidOp, exDenormalized, exZeroDivide, exOverflow,
+      exUnderflow, exPrecision]);
     if not LoadSDL2(Error) then raise Exception.Create(Error);
     InitFlags := SDL_INIT_VIDEO or SDL_INIT_EVENTS or SDL_INIT_TIMER;
     if not FNoAudio then InitFlags := InitFlags or SDL_INIT_AUDIO;
@@ -56,7 +61,7 @@ begin
     FInitialized := True;
     SDL_SetHint('SDL_RENDER_SCALE_QUALITY', 'nearest');
     FWindow := SDL_CreateWindow('Mega Drive - Pascal', SDL_WINDOWPOS_CENTERED,
-      SDL_WINDOWPOS_CENTERED, FMachine.VDP.Width * FScale, FMachine.VDP.Height * FScale,
+      SDL_WINDOWPOS_CENTERED, VDP_MAX_WIDTH * FScale, FMachine.VDP.ActiveLines * FScale,
       SDL_WINDOW_SHOWN or SDL_WINDOW_RESIZABLE or SDL_WINDOW_ALLOW_HIGHDPI);
     if FWindow = nil then raise Exception.Create('SDL_CreateWindow: ' + SDLError);
     FRenderer := SDL_CreateRenderer(FWindow, -1, SDL_RENDERER_ACCELERATED or SDL_RENDERER_PRESENTVSYNC);
@@ -229,12 +234,23 @@ end;
 
 procedure TMDFrontend.QueueAudio;
 var
-  Bytes: LongWord;
+  Bytes, Queued: LongWord;
+  Silence: array of SmallInt;
 begin
   if (FAudioDevice = 0) or (FMachine.Audio.SampleFrames = 0) then Exit;
-  if Assigned(SDL_GetQueuedAudioSize) and Assigned(SDL_ClearQueuedAudio) then
-    if SDL_GetQueuedAudioSize(FAudioDevice) > MD_SAMPLE_RATE * 16 then
-      SDL_ClearQueuedAudio(FAudioDevice);
+  if Assigned(SDL_GetQueuedAudioSize) then
+  begin
+    Queued := SDL_GetQueuedAudioSize(FAudioDevice);
+    { Skip a frame rather than let the sound fall behind the picture. }
+    if Queued > MD_SAMPLE_RATE * 4 div 5 then Exit;
+    if Queued = 0 then
+    begin
+      { Start, or restart after a gap, with 40 ms in hand. }
+      Silence := nil;
+      SetLength(Silence, MD_SAMPLE_RATE div 25 * 2);
+      SDL_QueueAudio(FAudioDevice, @Silence[0], Length(Silence) * SizeOf(SmallInt));
+    end;
+  end;
   Bytes := FMachine.Audio.SampleFrames * 4;
   if SDL_QueueAudio(FAudioDevice, @FMachine.Audio.Samples[0], Bytes) <> 0 then
     raise Exception.Create('SDL_QueueAudio: ' + SDLError);
@@ -242,22 +258,22 @@ end;
 
 procedure TMDFrontend.RunFrame;
 var
-  Start, Elapsed, Target: LongWord;
+  Now: LongWord;
   OutputW, OutputH, DestW, DestH: LongInt;
   ScaleFactor: Double;
   Dest: TSDL_Rect;
 begin
-  Start := SDL_GetTicks();
   FMachine.RunFrame;
   QueueAudio;
   EnsureTexture;
   if SDL_UpdateTexture(FTexture, nil, @FMachine.VDP.Pixels[0],
-    FTextureWidth * SizeOf(LongWord)) <> 0 then
+    VDP_MAX_WIDTH * SizeOf(LongWord)) <> 0 then
     raise Exception.Create('SDL_UpdateTexture: ' + SDLError);
   SDL_GetRendererOutputSize(FRenderer, @OutputW, @OutputH);
-  ScaleFactor := Min(OutputW / FTextureWidth, OutputH / FTextureHeight);
-  DestW := Trunc(FTextureWidth * ScaleFactor);
-  DestH := Trunc(FTextureHeight * ScaleFactor);
+  { Both widths fill the same part of a TV line, so 256-pixel modes stretch. }
+  ScaleFactor := Min(OutputW / VDP_MAX_WIDTH, OutputH / FMachine.VDP.ActiveLines);
+  DestW := Trunc(VDP_MAX_WIDTH * ScaleFactor);
+  DestH := Trunc(FMachine.VDP.ActiveLines * ScaleFactor);
   Dest.x := (OutputW - DestW) div 2;
   Dest.y := (OutputH - DestH) div 2;
   Dest.w := DestW;
@@ -267,9 +283,12 @@ begin
   if SDL_RenderCopy(FRenderer, FTexture, nil, @Dest) <> 0 then
     raise Exception.Create('SDL_RenderCopy: ' + SDLError);
   SDL_RenderPresent(FRenderer);
-  Target := Round(1000 / FMachine.FramesPerSecond);
-  Elapsed := SDL_GetTicks() - Start;
-  if Elapsed < Target then SDL_Delay(Target - Elapsed);
+  { Keep a fractional schedule: rounding each frame to whole milliseconds
+    would run NTSC about 2% slow. }
+  Now := SDL_GetTicks();
+  FNextFrame := FNextFrame + 1000 / FMachine.FramesPerSecond;
+  if Abs(FNextFrame - Now) > 100 then FNextFrame := Now;
+  if FNextFrame > Now then SDL_Delay(Trunc(FNextFrame - Now));
 end;
 
 end.

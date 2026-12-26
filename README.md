@@ -19,7 +19,8 @@ and commercial-game compatibility has not been established. See
 - Event-driven VDP, Z80, audio, and controller synchronization
 - Z80 execution with 68000 bus request/reset and banked cartridge access
 - H32/H40, 224/240-line NTSC/PAL VDP modes
-- Plane A/B, window, sprites, scrolling, CRAM/VSRAM, and memory/fill/copy DMA
+- Plane A/B, window, sprites, scrolling, shadow/highlight, CRAM/VSRAM, and
+  memory/fill/copy DMA
 - Standard three-button and sequenced six-button controllers
 - YM2612 FM and SN76489 PSG mixed to 44.1 kHz stereo PCM
 - Sega, ExtendedSSF, Realtec, Radica, SF001/SF002/SF004, SegaNet, and multi-cart mappers

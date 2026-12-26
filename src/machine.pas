@@ -43,6 +43,7 @@ type
     procedure UpdateIRQ;
     procedure CheckZ80Interrupt;
     procedure SyncMachine(S: TStateIO);
+    procedure SyncStream(Stream: TStream; Saving: Boolean);
   public
     constructor Create(ROM: TMDCartridge);
     destructor Destroy; override;
@@ -126,6 +127,7 @@ begin
   FZ80Callbacks.PortWriteCallback := @Z80WriteCallback;
   FCPU.Hook := @CPUHook;
   FCPU.CycleHook := @CPUCycle;
+  FCPU.TASWriteDisabled := True;
   Reset;
 end;
 
@@ -143,6 +145,7 @@ end;
 procedure TMegadriveMachine.Reset;
 begin
   FMapper.Reset;
+  FCartridge.ResetSRAMControl;
   FillChar(FRAM, SizeOf(FRAM), 0);
   FillChar(FZRAM, SizeOf(FZRAM), 0);
   FVDP.Reset(FLines = 313);
@@ -215,10 +218,8 @@ begin
       FZBank := ((FZBank shr 1) or (Cardinal(Value and 1) shl 23)) and $FF8000;
     $7F00..$7F1F:
       begin
-        case Address and $1E of
-          0, 2: FVDP.WriteData(Value * $101);
-          4, 6: FVDP.WriteControl(Value * $101);
-        end;
+        { Same decoding as the 68000 side, including the PSG at $7F11. }
+        WriteBusByte($C00000 or (Address and $1F), Value);
       end;
     $8000..$FFFF:
       begin
@@ -361,27 +362,47 @@ begin
   end;
   if Address = $A11100 then
   begin
-    if LowByte then V := Value and $FF else V := Value shr 8;
-    FBusRequested := (V and 1) = 0;
+    { Bit 8 of the word, so bit 0 of the even byte: 1 requests the Z80 bus. }
+    if HighByte then FBusRequested := (Value and $0100) <> 0;
     Exit;
   end;
   if Address = $A11200 then
   begin
-    if LowByte then V := Value and $FF else V := Value shr 8;
-    FZReset := (V and 1) = 0;
-    if FZReset then Z80Reset(FZ80);
+    { 0 asserts reset, which also resets the YM2612; $0100 releases it. }
+    if HighByte then
+    begin
+      FZReset := (Value and $0100) = 0;
+      if FZReset then
+      begin
+        Z80Reset(FZ80);
+        FAudio.ResetFM;
+      end;
+    end;
+    Exit;
+  end;
+  if (Address = $A130F0) and LowByte then
+  begin
+    FCartridge.WriteSRAMControl(Value and $FF);
     Exit;
   end;
   if (Address and $E700E0) = $C00000 then
   begin
-    if ((Address and $1F) = $10) and LowByte then
+    if (Address and $18) = $10 then
     begin
-      FAudio.WritePSG(Value and $FF);
+      if LowByte then FAudio.WritePSG(Value and $FF);
       Exit;
     end;
+    { The VDP sees a byte write on both halves of its bus. }
+    if not LowByte then Value := (Value and $FF00) or (Value shr 8)
+    else if not HighByte then Value := (Value and $FF) * $101;
     case Address and $1E of
       0, 2: FVDP.WriteData(Value);
-      4, 6: FVDP.WriteControl(Value);
+      4, 6:
+        begin
+          FVDP.WriteControl(Value);
+          { Memory DMA holds the 68000 off the bus. }
+          Inc(FCPUBaseTime, FVDP.TakeStall);
+        end;
     end;
   end;
 end;
@@ -453,16 +474,18 @@ begin
 end;
 
 procedure TMegadriveMachine.AdvanceMachine(Target: Int64);
-var
-  Delta: Int64;
+const
+  { Short enough that a long DMA stall cannot step over a line. }
+  MaxStep = 1000;
 begin
-  if Target <= FVDP.MasterTime then Exit;
-  Delta := Target - FVDP.MasterTime;
-  FVDP.Advance(Delta);
-  SyncZ80(FVDP.MasterTime);
-  FAudio.Advance(FVDP.MasterTime);
-  FInput.Advance(FVDP.MasterTime, FMasterClock);
-  CheckZ80Interrupt;
+  while FVDP.MasterTime < Target do
+  begin
+    FVDP.Advance(Min(Target - FVDP.MasterTime, MaxStep));
+    SyncZ80(FVDP.MasterTime);
+    FAudio.Advance(FVDP.MasterTime);
+    FInput.Advance(FVDP.MasterTime, FMasterClock);
+    CheckZ80Interrupt;
+  end;
 end;
 
 procedure TMegadriveMachine.CPUCycle(Cpu: TM68000; const Event: TM68kCycleEvent);
@@ -472,9 +495,9 @@ end;
 
 procedure TMegadriveMachine.CheckZ80Interrupt;
 begin
-  if (FVDP.Line = FVDP.Height) and (FLastVDPLine <> FVDP.Height) then
+  if (FVDP.Line = FVDP.ActiveLines) and (FLastVDPLine <> FVDP.ActiveLines) then
     Z80Interrupt(FZ80, 1);
-  if ((FVDP.Line = FVDP.Height + 1) or (FVDP.Line = 0)) and
+  if ((FVDP.Line = FVDP.ActiveLines + 1) or (FVDP.Line = 0)) and
     (FLastVDPLine <> FVDP.Line) then
     Z80Interrupt(FZ80, 0);
   FLastVDPLine := FVDP.Line;
@@ -572,9 +595,10 @@ begin
   try
     Header := AnsiString(Format('P6'#10'%d %d'#10'255'#10, [FVDP.Width, FVDP.Height]));
     Stream.WriteBuffer(Header[1], Length(Header));
+    { Rows are VDP_MAX_WIDTH apart whatever the display width. }
     for I := 0 to FVDP.Width * FVDP.Height - 1 do
     begin
-      Pixel := FVDP.Pixels[I];
+      Pixel := FVDP.Pixels[I div FVDP.Width * VDP_MAX_WIDTH + I mod FVDP.Width];
       RGB[0] := (Pixel shr 16) and $FF;
       RGB[1] := (Pixel shr 8) and $FF;
       RGB[2] := Pixel and $FF;
@@ -609,10 +633,21 @@ begin
   FInput.SyncState(S);
 end;
 
+procedure TMegadriveMachine.SyncStream(Stream: TStream; Saving: Boolean);
+var
+  S: TStateIO;
+begin
+  S := TStateIO.Create(Stream, Saving);
+  try
+    SyncMachine(S);
+  finally
+    S.Free;
+  end;
+end;
+
 procedure TMegadriveMachine.SaveState(const FileName: string);
 var
   Stream: TFileStream;
-  S: TStateIO;
   Version: LongWord;
   ROMSize, Fingerprint: QWord;
 begin
@@ -624,12 +659,7 @@ begin
     Stream.WriteBuffer(Version, SizeOf(Version));
     Stream.WriteBuffer(ROMSize, SizeOf(ROMSize));
     Stream.WriteBuffer(Fingerprint, SizeOf(Fingerprint));
-    S := TStateIO.Create(Stream, True);
-    try
-      SyncMachine(S);
-    finally
-      S.Free;
-    end;
+    SyncStream(Stream, True);
   finally
     Stream.Free;
   end;
@@ -638,7 +668,7 @@ end;
 procedure TMegadriveMachine.LoadState(const FileName: string);
 var
   Stream: TFileStream;
-  S: TStateIO;
+  Backup: TMemoryStream;
   Magic: string;
   Version: LongWord;
   ROMSize, Fingerprint, ExpectedSize, ExpectedFingerprint: QWord;
@@ -656,14 +686,22 @@ begin
       raise EStateError.CreateFmt('Unsupported save-state version %d', [Version]);
     if (ROMSize <> ExpectedSize) or (Fingerprint <> ExpectedFingerprint) then
       raise EStateError.Create('Save state belongs to a different ROM');
-    S := TStateIO.Create(Stream, False);
+    { A damaged file must not leave the machine half loaded. }
+    Backup := TMemoryStream.Create;
     try
-      SyncMachine(S);
+      SyncStream(Backup, True);
+      try
+        SyncStream(Stream, False);
+        if Stream.Position <> Stream.Size then
+          raise EStateError.Create('Unexpected trailing data in save state');
+      except
+        Backup.Position := 0;
+        SyncStream(Backup, False);
+        raise;
+      end;
     finally
-      S.Free;
+      Backup.Free;
     end;
-    if Stream.Position <> Stream.Size then
-      raise EStateError.Create('Unexpected trailing data in save state');
   finally
     Stream.Free;
   end;
