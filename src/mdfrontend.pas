@@ -61,7 +61,7 @@ begin
     FInitialized := True;
     SDL_SetHint('SDL_RENDER_SCALE_QUALITY', 'nearest');
     FWindow := SDL_CreateWindow('Mega Drive - Pascal', SDL_WINDOWPOS_CENTERED,
-      SDL_WINDOWPOS_CENTERED, FMachine.VDP.Width * FScale, FMachine.VDP.ActiveLines * FScale,
+      SDL_WINDOWPOS_CENTERED, VDP_MAX_WIDTH * FScale, FMachine.VDP.ActiveLines * FScale,
       SDL_WINDOW_SHOWN or SDL_WINDOW_RESIZABLE or SDL_WINDOW_ALLOW_HIGHDPI);
     if FWindow = nil then raise Exception.Create('SDL_CreateWindow: ' + SDLError);
     FRenderer := SDL_CreateRenderer(FWindow, -1, SDL_RENDERER_ACCELERATED or SDL_RENDERER_PRESENTVSYNC);
@@ -270,8 +270,9 @@ begin
     VDP_MAX_WIDTH * SizeOf(LongWord)) <> 0 then
     raise Exception.Create('SDL_UpdateTexture: ' + SDLError);
   SDL_GetRendererOutputSize(FRenderer, @OutputW, @OutputH);
-  ScaleFactor := Min(OutputW / FTextureWidth, OutputH / FMachine.VDP.ActiveLines);
-  DestW := Trunc(FTextureWidth * ScaleFactor);
+  { Both widths fill the same part of a TV line, so 256-pixel modes stretch. }
+  ScaleFactor := Min(OutputW / VDP_MAX_WIDTH, OutputH / FMachine.VDP.ActiveLines);
+  DestW := Trunc(VDP_MAX_WIDTH * ScaleFactor);
   DestH := Trunc(FMachine.VDP.ActiveLines * ScaleFactor);
   Dest.x := (OutputW - DestW) div 2;
   Dest.y := (OutputH - DestH) div 2;
