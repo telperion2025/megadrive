@@ -16,6 +16,9 @@ $(BUILD)/cpuexc: tests/cpuexc.pas $(SRC)/m68k.pas $(SRC)/cycles68k.inc $(SRC)/sa
 $(BUILD)/cpuvec: tests/cpuvec.pas $(SRC)/m68k.pas $(SRC)/cycles68k.inc $(SRC)/savestate.pas | $(BUILD)
 	$(PASCAL)
 
+$(BUILD)/cputiming: tests/cputiming.pas $(SRC)/m68k.pas $(SRC)/cycles68k.inc $(SRC)/savestate.pas | $(BUILD)
+	$(PASCAL)
+
 $(BUILD)/megadrive: megadrive.lpr $(wildcard $(SRC)/*.pas) | $(BUILD)
 	$(PASCAL)
 
@@ -25,8 +28,9 @@ $(BUILD)/runtests: tests/runtests.pas tests/bootrom.pas $(wildcard $(SRC)/*.pas)
 $(BUILD)/mkbootrom: tests/mkbootrom.pas tests/bootrom.pas | $(BUILD)
 	$(PASCAL)
 
-check: all $(BUILD)/cpuexc
+check: all $(BUILD)/cpuexc $(BUILD)/cputiming
 	$(BUILD)/cpuexc
+	$(BUILD)/cputiming
 	$(BUILD)/runtests
 	$(MAKE) smoke
 

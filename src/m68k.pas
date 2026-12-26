@@ -1,6 +1,7 @@
 { m68k.pas - Motorola 68000 interpreter core for the Megadrive emulator.
 
   Core reused from the Lisa emulator with permission under its MIT licence.
+  Bus timing algorithms are adapted from go-chip-m68k under its MIT licence.
   Megadrive bus integration and PaCifiST-derived BCD routines are listed in NOTICE.
 
   Written to the M68000 Programmer's Reference Manual (Motorola M68000PM/AD)
@@ -58,6 +59,17 @@ type
     Return True to skip normal execution (the hook changed PC itself). }
   TM68kHook = function(Cpu: TM68000): Boolean of object;
 
+  TM68kCycleEvent = record
+    StartCycle: QWord;
+    Cycles: Integer;
+    BusAccess: Boolean;
+    Address: LongWord;
+    Size: Integer;
+    IsWrite, IsProgram: Boolean;
+  end;
+
+  TM68kCycleHook = procedure(Cpu: TM68000; const Event: TM68kCycleEvent) of object;
+
   TM68000 = class
   private
     FBus: TM68kBus;
@@ -66,6 +78,32 @@ type
     FPrevOpPC: LongWord;        { address of the instruction before it }
     FOpFetch: Boolean;          { fetching an opcode (for bus errors) }
     FCyc: Integer;              { clock cycles of the current step }
+    FPrefetchIRQ, FPrefetchIRC: Word;
+    FPrefetchAU: LongWord;
+    FPrefetchValid, FNPdone, FTimingActive: Boolean;
+    FTimelineCycles: QWord;
+    FStepTimeline, FStepBus, FStepInternal: Integer;
+    procedure AdvanceTime(Cycles: Integer; BusAccess: Boolean; Address: LongWord;
+      Size: Integer; IsWrite, IsProgram: Boolean);
+    procedure Idle(Cycles: Integer);
+    procedure FinishIdle(Cycles: Integer);
+    function BusRead8(Addr: LongWord; Sup: Boolean; IsProgram: Boolean = False): Byte;
+    function BusRead16(Addr: LongWord; Sup: Boolean; IsProgram: Boolean = False): Word;
+    function BusRead32(Addr: LongWord; Sup: Boolean; IsProgram: Boolean = False): LongWord;
+    procedure BusWrite8(Addr: LongWord; Value: Byte; Sup: Boolean; IsProgram: Boolean = False);
+    procedure BusWrite16(Addr: LongWord; Value: Word; Sup: Boolean; IsProgram: Boolean = False);
+    procedure BusWrite32(Addr: LongWord; Value: LongWord; Sup: Boolean; IsProgram: Boolean = False);
+    procedure BusWrite32LowFirst(Addr: LongWord; Value: LongWord; Sup: Boolean; IsProgram: Boolean = False);
+    procedure LoadQueue(Address: LongWord);
+    procedure LoadExceptionQueue(Address: LongWord);
+    procedure EnsureQueue;
+    procedure Refill;
+    procedure PrefetchNext;
+    procedure Jump(Address: LongWord);
+    procedure ReloadQueue;
+    procedure BeginStep;
+    procedure EndStep;
+    procedure TimedOddAccess(Addr: LongWord; IsWrite, Sup, IsProgram: Boolean);
     procedure Illegal;
     procedure Privilege;
     procedure LineA;
@@ -88,6 +126,8 @@ type
       Step). A step spent stopped counts STOP_CYCLES. }
     Cycles: QWord;
     LastCycles: Integer;
+    LastTimelineCycles, LastBusCycles, LastInternalCycles, LastTimingDelta: Integer;
+    CycleHook: TM68kCycleHook;
     LastException: Integer;          { vector taken by the last Step, or 0 }
     { Print each exception taken (except interrupts and TRAPs) on stderr:
       step, vector, the instruction's PC, the new PC and the SR. }
@@ -104,6 +144,7 @@ type
     procedure SetUSP(V: LongWord);
     procedure SetSSP(V: LongWord);
     procedure Reset;
+    procedure SetPC(Address: LongWord);
     procedure Step;
     { Run up to N instructions; returns the number executed. }
     function Run(N: QWord): QWord;
@@ -113,6 +154,10 @@ type
     procedure Interrupt(Level: Integer);
     property Bus: TM68kBus read FBus;
     property OpPC: LongWord read FOpPC;
+    property TimelineCycles: QWord read FTimelineCycles;
+    property PrefetchIRQ: Word read FPrefetchIRQ;
+    property PrefetchIRC: Word read FPrefetchIRC;
+    property PrefetchAU: LongWord read FPrefetchAU;
     procedure SyncState(S: TStateIO);
   end;
 
@@ -135,7 +180,7 @@ type
   TEAKind = (ekD, ekA, ekMem, ekImm);
   TEA = record
     Kind: TEAKind;
-    Reg: Integer;
+    Reg, Mode: Integer;
     Addr: LongWord;    { memory address, or the immediate value }
     Prog: Boolean;     { PC-relative: read from the program space }
   end;
@@ -253,6 +298,75 @@ begin
   Result := LongWord(LongInt(SmallInt(Word(V))));
 end;
 
+function TimingMulCycles(Src: Word; Signed: Boolean): Integer;
+var x: Word; n: Integer;
+begin
+  x := Src;
+  if Signed then x := x xor Word(x shl 1);
+  n := 0;
+  while x <> 0 do
+  begin
+    Inc(n, x and 1);
+    x := x shr 1;
+  end;
+  Result := 38 + 2 * n;
+end;
+
+function LongIdle(Mode, Reg: Integer): Integer; inline;
+begin
+  if (Mode >= 2) and not ((Mode = 7) and (Reg = 4)) then Result := 2
+  else Result := 4;
+end;
+
+function DivUCycles(Dividend, Divisor: LongWord): Integer;
+var r: LongWord; i: Integer; carry: Boolean;
+begin
+  if Dividend shr 16 >= Divisor then Exit(10);
+  r := Dividend shr 16;
+  Result := 136;
+  for i := 15 downto 1 do
+  begin
+    carry := (r and $8000) <> 0;
+    r := ((r shl 1) or ((Dividend shr i) and 1)) and $1FFFF;
+    if carry then
+    begin
+      r := r - Divisor;
+      Dec(Result, 4);
+    end
+    else if r >= Divisor then
+    begin
+      r := r - Divisor;
+      Dec(Result, 2);
+    end;
+  end;
+end;
+
+function DivSCycles(Dividend, Divisor: LongInt): Integer;
+var ad, av, q: LongWord; n: Integer;
+begin
+  ad := LongWord(Dividend); av := LongWord(Divisor);
+  if Dividend < 0 then ad := -ad;
+  if Divisor < 0 then av := -av;
+  if ad shr 16 >= av then
+  begin
+    if Dividend < 0 then Result := 18 else Result := 16;
+    Exit;
+  end;
+  Result := 150;
+  if (Dividend < 0) and (Divisor < 0) then Inc(Result, 4)
+  else if Dividend < 0 then Inc(Result, 6)
+  else if Divisor < 0 then Inc(Result, 2);
+  q := ad div av;
+  n := 0;
+  while q <> 0 do
+  begin
+    Inc(n, q and 1);
+    q := q shr 1;
+  end;
+  if ((ad div av) and 1) <> 0 then Dec(n);
+  Dec(Result, 2 * n);
+end;
+
 { ---- TM68000 ---- }
 
 constructor TM68000.Create(ABus: TM68kBus);
@@ -260,6 +374,170 @@ begin
   inherited Create;
   FBus := ABus;
   SRHigh := $2700;
+  FPrefetchValid := False;
+  FTimingActive := False;
+  FTimelineCycles := 0;
+end;
+
+procedure TM68000.AdvanceTime(Cycles: Integer; BusAccess: Boolean; Address: LongWord;
+  Size: Integer; IsWrite, IsProgram: Boolean);
+var
+  Event: TM68kCycleEvent;
+begin
+  if Cycles <= 0 then Exit;
+  Event.StartCycle := FTimelineCycles;
+  Event.Cycles := Cycles;
+  Event.BusAccess := BusAccess;
+  Event.Address := Address and $FFFFFF;
+  Event.Size := Size;
+  Event.IsWrite := IsWrite;
+  Event.IsProgram := IsProgram;
+  if Assigned(CycleHook) then CycleHook(Self, Event);
+  Inc(FTimelineCycles, Cycles);
+  Inc(FStepTimeline, Cycles);
+  if BusAccess then Inc(FStepBus, Cycles) else Inc(FStepInternal, Cycles);
+end;
+
+procedure TM68000.Idle(Cycles: Integer);
+begin
+  AdvanceTime(Cycles, False, 0, 0, False, False);
+end;
+
+procedure TM68000.FinishIdle(Cycles: Integer);
+begin
+  if not FNPdone then PrefetchNext;
+  Idle(Cycles);
+end;
+
+function TM68000.BusRead8(Addr: LongWord; Sup, IsProgram: Boolean): Byte;
+begin
+  AdvanceTime(4, True, Addr, 1, False, IsProgram);
+  Result := FBus.Read8(Addr and $FFFFFF, Sup);
+end;
+
+function TM68000.BusRead16(Addr: LongWord; Sup, IsProgram: Boolean): Word;
+begin
+  AdvanceTime(4, True, Addr, 2, False, IsProgram);
+  Result := FBus.Read16(Addr and $FFFFFF, Sup);
+end;
+
+function TM68000.BusRead32(Addr: LongWord; Sup, IsProgram: Boolean): LongWord;
+var
+  Hi: Word;
+begin
+  Hi := BusRead16(Addr, Sup, IsProgram);
+  Result := (LongWord(Hi) shl 16) or BusRead16(Addr + 2, Sup, IsProgram);
+end;
+
+procedure TM68000.BusWrite8(Addr: LongWord; Value: Byte; Sup, IsProgram: Boolean);
+begin
+  AdvanceTime(4, True, Addr, 1, True, IsProgram);
+  FBus.Write8(Addr and $FFFFFF, Value, Sup);
+end;
+
+procedure TM68000.BusWrite16(Addr: LongWord; Value: Word; Sup, IsProgram: Boolean);
+begin
+  AdvanceTime(4, True, Addr, 2, True, IsProgram);
+  FBus.Write16(Addr and $FFFFFF, Value, Sup);
+end;
+
+procedure TM68000.BusWrite32(Addr: LongWord; Value: LongWord; Sup, IsProgram: Boolean);
+begin
+  BusWrite16(Addr, Value shr 16, Sup, IsProgram);
+  BusWrite16(Addr + 2, Word(Value), Sup, IsProgram);
+end;
+
+procedure TM68000.BusWrite32LowFirst(Addr: LongWord; Value: LongWord; Sup, IsProgram: Boolean);
+begin
+  BusWrite16(Addr + 2, Word(Value), Sup, IsProgram);
+  BusWrite16(Addr, Value shr 16, Sup, IsProgram);
+end;
+
+procedure TM68000.LoadQueue(Address: LongWord);
+begin
+  FPrefetchIRQ := FBus.Read16(Address and $FFFFFF, Sup);
+  FPrefetchIRC := FBus.Read16((Address + 2) and $FFFFFF, Sup);
+  FPrefetchAU := Address + 4;
+  FPrefetchValid := True;
+  FNPdone := False;
+  PC := Address;
+end;
+
+procedure TM68000.LoadExceptionQueue(Address: LongWord);
+begin
+  AdvanceTime(4, True, Address, 2, False, True);
+  FPrefetchIRC := FBus.Read16(Address and $FFFFFF, Sup);
+  Idle(2);
+  FPrefetchIRQ := FPrefetchIRC;
+  AdvanceTime(4, True, Address + 2, 2, False, True);
+  FPrefetchIRC := FBus.Read16((Address + 2) and $FFFFFF, Sup);
+  FPrefetchAU := Address + 4;
+  FPrefetchValid := True;
+  FNPdone := True;
+  PC := Address;
+end;
+
+procedure TM68000.EnsureQueue;
+begin
+  if not FPrefetchValid then LoadQueue(PC)
+  else if PC <> FPrefetchAU - 4 then LoadQueue(PC);
+end;
+
+procedure TM68000.Refill;
+begin
+  FOpFetch := True;
+  FPrefetchIRC := BusRead16(FPrefetchAU, Sup, True);
+  FOpFetch := False;
+  Inc(FPrefetchAU, 2);
+  PC := FPrefetchAU - 2;
+end;
+
+procedure TM68000.PrefetchNext;
+begin
+  FPrefetchIRQ := FPrefetchIRC;
+  Refill;
+  FNPdone := True;
+end;
+
+procedure TM68000.Jump(Address: LongWord);
+begin
+  FPrefetchAU := Address;
+  FPrefetchIRC := BusRead16(Address, Sup, True);
+  Inc(FPrefetchAU, 2);
+  PC := FPrefetchAU - 2;
+  FNPdone := False;
+end;
+
+procedure TM68000.ReloadQueue;
+begin
+  Idle(4);
+  Jump(PC);
+end;
+
+procedure TM68000.BeginStep;
+begin
+  FStepTimeline := 0;
+  FStepBus := 0;
+  FStepInternal := 0;
+  FNPdone := False;
+  FTimingActive := True;
+  EnsureQueue;
+end;
+
+procedure TM68000.EndStep;
+begin
+  if not FTimingActive then Exit;
+  LastTimelineCycles := FStepTimeline;
+  LastBusCycles := FStepBus;
+  LastInternalCycles := FStepInternal;
+  LastTimingDelta := FStepTimeline - FCyc;
+  FTimingActive := False;
+end;
+
+procedure TM68000.TimedOddAccess(Addr: LongWord; IsWrite, Sup, IsProgram: Boolean);
+begin
+  AdvanceTime(4, True, Addr, 2, IsWrite, IsProgram);
+  OddAccess(Addr, IsWrite, Sup, IsProgram);
 end;
 
 function TM68000.Sup: Boolean;
@@ -335,10 +613,30 @@ begin
   Halted := False;
   A[7] := FBus.Read32(0, True);
   PC := FBus.Read32(4, True);
+  FTimelineCycles := 0;
+  FStepTimeline := 0;
+  FStepBus := 0;
+  FStepInternal := 0;
+  LastTimelineCycles := 0;
+  LastBusCycles := 0;
+  LastInternalCycles := 0;
+  LastTimingDelta := 0;
+  FTimingActive := False;
+  FPrefetchValid := False;
+  LoadQueue(PC);
+end;
+
+procedure TM68000.SetPC(Address: LongWord);
+begin
+  PC := Address;
+  FPrefetchValid := False;
+  FNPdone := False;
 end;
 
 procedure TM68000.Exception_(Vec: Integer; PushPC: LongWord);
-var old: Word;
+var
+  old: Word;
+  Target: LongWord;
 begin
   LastException := Vec;
   { An interrupt (or address error) adds its cycles to the step; an
@@ -346,18 +644,20 @@ begin
     Musashi does). }
   if ((Vec >= 24) and (Vec <= 31)) or (Vec = 3) or (Vec = VEC_TRACE) then Inc(FCyc, EXC_CYCLES[Vec])
   else FCyc := EXC_CYCLES[Vec and $FF];
+  Idle(4);
   old := GetSR;
   if ExcLog and not ((Vec >= 24) and (Vec <= 47)) then
     WriteLn(StdErr, 'exception: step ', Steps, ' vector ', Vec, ' at ',
       HexStr(FOpPC and $FFFFFF, 6), ' pushed PC ', HexStr(PushPC and $FFFFFF, 6),
       ' SR ', HexStr(old, 4));
-  SetSR((old or $2000) and not $8000);   { supervisor, trace off }
+  SetSR((old or $2000) and not $8000);
   A[7] := A[7] - 4;
-  if (A[7] and 1) <> 0 then OddAccess(A[7], True, True, False);
-  FBus.Write32(A[7], PushPC, True);
+  if (A[7] and 1) <> 0 then TimedOddAccess(A[7], True, True, False);
+  BusWrite32(A[7], PushPC, True, False);
   A[7] := A[7] - 2;
-  FBus.Write16(A[7], old, True);
-  PC := FBus.Read32(LongWord(Vec) * 4, True);
+  BusWrite16(A[7], old, True, False);
+  Target := BusRead32(LongWord(Vec) * 4, True, False);
+  LoadExceptionQueue(Target);
   Stopped := False;
 end;
 
@@ -376,7 +676,7 @@ procedure TM68000.BusError(Addr: LongWord; IsWrite: Boolean);
   return address and the pushed PC is these distances past the jump [C,
   from the OS handler]. Here the jump has run in full, so a JSR's push is
   undone and the PC is set to match. }
-var old, ssw, fcode: Word; ret: LongWord;
+var old, ssw, fcode: Word; ret, Target: LongWord;
 begin
   ret := PC;
   if FOpFetch then
@@ -399,6 +699,7 @@ begin
       the OS handler]. }
     ret := FOpPC + 2;
   FCyc := EXC_CYCLES[2];
+  Idle(8);
   old := GetSR;
   if ExcLog then
     WriteLn(StdErr, 'bus error: step ', Steps, ' at ', HexStr(FOpPC and $FFFFFF, 6),
@@ -408,16 +709,17 @@ begin
   ssw := fcode;
   if not IsWrite then ssw := ssw or $10;
   A[7] := A[7] - 4;
-  FBus.Write32(A[7], ret, True);
+  BusWrite32(A[7], ret, True);
   A[7] := A[7] - 2;
-  FBus.Write16(A[7], old, True);
+  BusWrite16(A[7], old, True);
   A[7] := A[7] - 2;
-  FBus.Write16(A[7], FOp, True);
+  BusWrite16(A[7], FOp, True);
   A[7] := A[7] - 4;
-  FBus.Write32(A[7], Addr, True);
+  BusWrite32(A[7], Addr, True);
   A[7] := A[7] - 2;
-  FBus.Write16(A[7], ssw, True);
-  PC := FBus.Read32(VEC_BUS_ERROR * 4, True);
+  BusWrite16(A[7], ssw, True);
+  Target := BusRead32(VEC_BUS_ERROR * 4, True);
+  LoadExceptionQueue(Target);
   Stopped := False;
 end;
 
@@ -427,10 +729,13 @@ end;
   instruction's cycles are dropped for the exception's 50, and an odd
   supervisor stack while stacking the frame halts the CPU. }
 procedure TM68000.AddressError(E: EM68kAddressError);
-var old, ssw: Word;
+var old, ssw: Word; Target, ret: LongWord;
 begin
   LastException := VEC_ADDRESS_ERROR;
   FCyc := EXC_CYCLES[VEC_ADDRESS_ERROR];
+  ret := PC;
+  if FNPdone then ret := FPrefetchAU - 4;
+  Idle(8);
   old := GetSR;
   if ExcLog then
     WriteLn(StdErr, 'address error: step ', Steps, ' at ', HexStr(FOpPC and $FFFFFF, 6),
@@ -439,17 +744,22 @@ begin
   ssw := E.Fc;
   if not E.IsWrite then ssw := ssw or $10;
   A[7] := A[7] - 4;
-  if (A[7] and 1) <> 0 then raise EM68kBusError.Create(A[7], True);   { double fault }
-  FBus.Write32(A[7], PC, True);
+  if (A[7] and 1) <> 0 then
+  begin
+    PC := ret;
+    raise EM68kBusError.Create(A[7], True);   { double fault }
+  end;
+  BusWrite32(A[7], ret, True);
   A[7] := A[7] - 2;
-  FBus.Write16(A[7], old, True);
+  BusWrite16(A[7], old, True);
   A[7] := A[7] - 2;
-  FBus.Write16(A[7], FOp, True);
+  BusWrite16(A[7], FOp, True);
   A[7] := A[7] - 4;
-  FBus.Write32(A[7], E.Address, True);
+  BusWrite32(A[7], E.Address, True);
   A[7] := A[7] - 2;
-  FBus.Write16(A[7], ssw, True);
-  PC := FBus.Read32(VEC_ADDRESS_ERROR * 4, True);
+  BusWrite16(A[7], ssw, True);
+  Target := BusRead32(VEC_ADDRESS_ERROR * 4, True);
+  LoadExceptionQueue(Target);
   Stopped := False;
 end;
 
@@ -458,6 +768,8 @@ var mask: Integer;
 begin
   mask := (SRHigh shr 8) and 7;
   if (Level < 7) and (Level <= mask) then Exit;
+  Idle(6);
+  AdvanceTime(4, True, Level, 0, False, False);
   Exception_(VEC_AUTOVECTOR_BASE + Level, PC);
   SRHigh := (SRHigh and not $0700) or Word(Level shl 8);
 end;
@@ -508,6 +820,7 @@ begin
           on EM68kBusError do begin Halted := True; Stopped := True; end;
           on EM68kAddressError do begin Halted := True; Stopped := True; end;
         end;
+        EndStep;
         if Halted then Break;
       end;
       on E: EM68kBusError do
@@ -524,6 +837,7 @@ begin
             Stopped := True;
           end;
         end;
+        EndStep;
         if Halted then Break;
       end;
     end;
@@ -538,9 +852,9 @@ var
 
   function Fetch16: Word; inline;
   begin
-    if (PC and 1) <> 0 then OddAccess(PC, False, Sup, True);
-    Result := FBus.Fetch16(PC, Sup);
-    PC := PC + 2;
+    if (PC and 1) <> 0 then TimedOddAccess(PC, False, Sup, True);
+    Result := FPrefetchIRC;
+    Refill;
   end;
 
   function Fetch32: LongWord; inline;
@@ -550,33 +864,46 @@ var
     Result := (hi shl 16) or Fetch16;
   end;
 
-  function ReadMem(Addr: LongWord; Size: Integer): LongWord; inline;
+  function ReadMem(Addr: LongWord; Size: Integer; IsProgram: Boolean = False): LongWord; inline;
   begin
-    if (Size <> 0) and ((Addr and 1) <> 0) then OddAccess(Addr, False, Sup, False);
+    if (Size <> 0) and ((Addr and 1) <> 0) then TimedOddAccess(Addr, False, Sup, IsProgram);
     case Size of
-      0: Result := FBus.Read8(Addr, Sup);
-      1: Result := FBus.Read16(Addr, Sup);
+      0: Result := BusRead8(Addr, Sup, IsProgram);
+      1: Result := BusRead16(Addr, Sup, IsProgram);
     else
-      Result := FBus.Read32(Addr, Sup);
+      Result := BusRead32(Addr, Sup, IsProgram);
     end;
   end;
 
   procedure WriteMem(Addr: LongWord; Size: Integer; V: LongWord); inline;
   begin
-    if (Size <> 0) and ((Addr and 1) <> 0) then OddAccess(Addr, True, Sup, False);
+    if (Size <> 0) and ((Addr and 1) <> 0) then TimedOddAccess(Addr, True, Sup, False);
     case Size of
-      0: FBus.Write8(Addr, Byte(V), Sup);
-      1: FBus.Write16(Addr, Word(V), Sup);
+      0: BusWrite8(Addr, Byte(V), Sup);
+      1: BusWrite16(Addr, Word(V), Sup);
     else
-      FBus.Write32(Addr, V, Sup);
+      BusWrite32(Addr, V, Sup);
+    end;
+  end;
+
+  procedure WriteMemLowFirst(Addr: LongWord; Size: Integer; V: LongWord); inline;
+  begin
+    if (Size <> 0) and ((Addr and 1) <> 0) then
+      if Size = 2 then TimedOddAccess(Addr + 2, True, Sup, False)
+      else TimedOddAccess(Addr, True, Sup, False);
+    case Size of
+      0: BusWrite8(Addr, Byte(V), Sup);
+      1: BusWrite16(Addr, Word(V), Sup);
+    else
+      BusWrite32LowFirst(Addr, V, Sup);
     end;
   end;
 
   procedure Push32(V: LongWord);
   begin
     A[7] := A[7] - 4;
-    if (A[7] and 1) <> 0 then OddAccess(A[7], True, Sup, False);
-    FBus.Write32(A[7], V, Sup);
+    if (A[7] and 1) <> 0 then TimedOddAccess(A[7], True, Sup, False);
+    BusWrite32(A[7], V, Sup);
   end;
 
   function Pop16: Word;
@@ -584,9 +911,9 @@ var
     if (A[7] and 1) <> 0 then
     begin                                    { as Musashi: A7 moves first }
       A[7] := A[7] + 2;
-      OddAccess(A[7] - 2, False, Sup, False);
+      TimedOddAccess(A[7] - 2, False, Sup, False);
     end;
-    Result := FBus.Read16(A[7], Sup);
+    Result := BusRead16(A[7], Sup);
     A[7] := A[7] + 2;
   end;
 
@@ -595,30 +922,110 @@ var
     if (A[7] and 1) <> 0 then
     begin                                    { as Musashi: A7 moves first }
       A[7] := A[7] + 4;
-      OddAccess(A[7] - 4, False, Sup, False);
+      TimedOddAccess(A[7] - 4, False, Sup, False);
     end;
-    Result := FBus.Read32(A[7], Sup);
+    Result := BusRead32(A[7], Sup);
     A[7] := A[7] + 4;
   end;
 
-  { brief extension word index: base + d8 + Xn }
-  function IndexAddr(Base: LongWord): LongWord;
-  var ext: Word; idx: LongWord; r: Integer;
+  function ReadPredec(Reg, Size: Integer): LongWord;
+  var addr, lo: LongWord; step: LongWord;
   begin
-    ext := Fetch16;
-    r := (ext shr 12) and 7;
-    if (ext and $8000) <> 0 then idx := A[r] else idx := D[r];
-    if (ext and $0800) = 0 then idx := SignExt16(idx);
-    Result := Base + SignExt8(ext) + idx;
+    if Size <> 2 then
+    begin
+      if Size = 0 then begin if Reg = 7 then step := 2 else step := 1; end
+      else step := 2;
+      A[Reg] := A[Reg] - step;
+      Result := ReadMem(A[Reg], Size);
+    end
+    else
+    begin
+      addr := A[Reg];
+      A[Reg] := addr - 4;
+      if (A[Reg] and 1) <> 0 then TimedOddAccess(A[Reg], False, Sup, False);
+      lo := ReadMem(addr - 2, 1);
+      Result := (ReadMem(addr - 4, 1) shl 16) or lo;
+    end;
+  end;
+
+  procedure WriteXResult(Reg, Size: Integer; V: LongWord);
+  begin
+    if Size <> 2 then
+    begin
+      if not FNPdone then PrefetchNext;
+      WriteMem(A[Reg], Size, V);
+    end
+    else
+    begin
+      WriteMem(A[Reg] + 2, 1, V);
+      if not FNPdone then PrefetchNext;
+      WriteMem(A[Reg], 1, V shr 16);
+    end;
+  end;
+
+  { brief extension word index: base + d8 + Xn }
+  function IndexValue(Base: LongWord; Ext: Word): LongWord;
+  var idx: LongWord; r: Integer;
+  begin
+    r := (Ext shr 12) and 7;
+    if (Ext and $8000) <> 0 then idx := A[r] else idx := D[r];
+    if (Ext and $0800) = 0 then idx := SignExt16(idx);
+    Result := Base + SignExt8(Ext) + idx;
+  end;
+
+  function IndexAddr(Base: LongWord): LongWord;
+  begin
+    Result := IndexValue(Base, Fetch16);
+  end;
+
+  function CtrlTarget(Mode, Reg: Integer): LongWord;
+  var hi: LongWord;
+  begin
+    case Mode of
+      2: Result := A[Reg];
+      5:
+        begin
+          Idle(2);
+          Result := A[Reg] + SignExt16(FPrefetchIRC);
+        end;
+      6:
+        begin
+          Idle(6);
+          Result := IndexValue(A[Reg], FPrefetchIRC);
+        end;
+    else
+      case Reg of
+        0:
+          begin
+            Idle(2);
+            Result := SignExt16(FPrefetchIRC);
+          end;
+        1:
+          begin
+            hi := Fetch16;
+            Result := (hi shl 16) or FPrefetchIRC;
+          end;
+        2:
+          begin
+            Idle(2);
+            Result := PC + SignExt16(FPrefetchIRC);
+          end;
+      else
+        Idle(6);
+        Result := IndexValue(PC, FPrefetchIRC);
+      end;
+    end;
   end;
 
   { Resolve an effective address. Size 0/1/2 (byte/word/long) sets the
     increment for (An)+/-(An) and the immediate width. }
-  function ResolveEA(Mode, Reg, Size: Integer): TEA;
+  function ResolveEAEx(Mode, Reg, Size: Integer; Timed: Boolean): TEA;
   var step: LongWord; base: LongWord;
   begin
     Result.Reg := Reg;
+    Result.Mode := Mode;
     Result.Prog := False;
+    if Timed and ((Mode = 4) or (Mode = 6) or ((Mode = 7) and (Reg = 3))) then Idle(2);
     case Mode of
       0: Result.Kind := ekD;
       1: Result.Kind := ekA;
@@ -656,6 +1063,11 @@ var
     end;
   end;
 
+  function ResolveEA(Mode, Reg, Size: Integer): TEA; inline;
+  begin
+    Result := ResolveEAEx(Mode, Reg, Size, True);
+  end;
+
   function GetEA(const E: TEA; Size: Integer): LongWord;
   begin
     case E.Kind of
@@ -663,8 +1075,8 @@ var
       ekA: Result := A[E.Reg] and SZMASK[Size];
       ekImm: Result := E.Addr and SZMASK[Size];
     else
-      if E.Prog and (Size <> 0) and ((E.Addr and 1) <> 0) then OddAccess(E.Addr, False, Sup, True);
-      Result := ReadMem(E.Addr, Size);
+      if E.Prog and (Size <> 0) and ((E.Addr and 1) <> 0) then TimedOddAccess(E.Addr, False, Sup, True);
+      Result := ReadMem(E.Addr, Size, E.Prog);
     end;
   end;
 
@@ -675,6 +1087,18 @@ var
       ekA: A[E.Reg] := V;
       ekMem: WriteMem(E.Addr, Size, V);
     end;
+  end;
+
+  procedure WriteBackEA(const E: TEA; Size: Integer; V: LongWord);
+  begin
+    if (E.Kind = ekMem) and (Size <> 0) and ((E.Addr and 1) <> 0) then
+    begin
+      SetEA(E, Size, V);
+      Exit;
+    end;
+    if not FNPdone then PrefetchNext;
+    if E.Kind = ekMem then WriteMemLowFirst(E.Addr, Size, V)
+    else SetEA(E, Size, V);
   end;
 
   procedure SetNZ(V: LongWord; Size: Integer); inline;
@@ -772,22 +1196,22 @@ var
         addr := A[reg] + SignExt16(Fetch16);
         case opm of
           4: begin
-               w := (FBus.Read8(addr, Sup) shl 8) or FBus.Read8(addr + 2, Sup);
+               w := (BusRead8(addr, Sup) shl 8) or BusRead8(addr + 2, Sup);
                D[dn] := (D[dn] and $FFFF0000) or w;
              end;
-          5: D[dn] := (LongWord(FBus.Read8(addr, Sup)) shl 24) or
-                      (LongWord(FBus.Read8(addr + 2, Sup)) shl 16) or
-                      (LongWord(FBus.Read8(addr + 4, Sup)) shl 8) or
-                      FBus.Read8(addr + 6, Sup);
+          5: D[dn] := (LongWord(BusRead8(addr, Sup)) shl 24) or
+                      (LongWord(BusRead8(addr + 2, Sup)) shl 16) or
+                      (LongWord(BusRead8(addr + 4, Sup)) shl 8) or
+                      BusRead8(addr + 6, Sup);
           6: begin
-               FBus.Write8(addr, Byte(D[dn] shr 8), Sup);
-               FBus.Write8(addr + 2, Byte(D[dn]), Sup);
+               BusWrite8(addr, Byte(D[dn] shr 8), Sup);
+               BusWrite8(addr + 2, Byte(D[dn]), Sup);
              end;
           7: begin
-               FBus.Write8(addr, Byte(D[dn] shr 24), Sup);
-               FBus.Write8(addr + 2, Byte(D[dn] shr 16), Sup);
-               FBus.Write8(addr + 4, Byte(D[dn] shr 8), Sup);
-               FBus.Write8(addr + 6, Byte(D[dn]), Sup);
+               BusWrite8(addr, Byte(D[dn] shr 24), Sup);
+               BusWrite8(addr + 2, Byte(D[dn] shr 16), Sup);
+               BusWrite8(addr + 4, Byte(D[dn] shr 8), Sup);
+               BusWrite8(addr + 6, Byte(D[dn]), Sup);
              end;
         end;
         Exit;
@@ -806,10 +1230,25 @@ var
       v := GetEA(e, sz);
       FZ := (v and (LongWord(1) shl bitn)) = 0;
       case opm of
-        1: SetEA(e, sz, v xor (LongWord(1) shl bitn));
-        2: SetEA(e, sz, v and not (LongWord(1) shl bitn));
-        3: SetEA(e, sz, v or (LongWord(1) shl bitn));
+        1: r := v xor (LongWord(1) shl bitn);
+        2: r := v and not (LongWord(1) shl bitn);
+        3: r := v or (LongWord(1) shl bitn);
+      else
+        r := v;
       end;
+      if opm = 0 then
+      begin
+        if (e.Kind = ekD) or (e.Kind = ekImm) then FinishIdle(2);
+      end
+      else if e.Kind = ekD then
+      begin
+        addr := bitn;
+        SetEA(e, sz, r);
+        if opm = 2 then bitn := 4 else bitn := 2;
+        if addr >= 16 then Inc(bitn, 2);
+        FinishIdle(bitn);
+      end
+      else WriteBackEA(e, sz, r);
       Exit;
     end;
 
@@ -828,10 +1267,24 @@ var
            v := GetEA(e, sz);
            FZ := (v and (LongWord(1) shl bitn)) = 0;
            case opm of
-             1: SetEA(e, sz, v xor (LongWord(1) shl bitn));
-             2: SetEA(e, sz, v and not (LongWord(1) shl bitn));
-             3: SetEA(e, sz, v or (LongWord(1) shl bitn));
+             1: r := v xor (LongWord(1) shl bitn);
+             2: r := v and not (LongWord(1) shl bitn);
+             3: r := v or (LongWord(1) shl bitn);
+           else
+             r := v;
            end;
+           if opm = 0 then
+           begin
+             if e.Kind = ekD then FinishIdle(2);
+           end
+           else if e.Kind = ekD then
+           begin
+             SetEA(e, sz, r);
+             if opm = 2 then sz := 4 else sz := 2;
+             if bitn >= 16 then Inc(sz, 2);
+             FinishIdle(sz);
+           end
+           else WriteBackEA(e, sz, r);
            Exit;
          end;
       7: begin Illegal; Exit; end;
@@ -864,8 +1317,10 @@ var
             end;
           end;
       else
-        Illegal;
+        begin Illegal; Exit; end;
       end;
+      Idle(4);
+      ReloadQueue;
       Exit;
     end;
     if (size = 3) or not ModeOK(mode, reg, EA_DATA_ALT) then begin Illegal; Exit; end;
@@ -875,20 +1330,32 @@ var
     e := ResolveEA(mode, reg, size);
     v := GetEA(e, size);
     case (op shr 9) and 7 of
-      0: begin r := v or imm; LogicFlags(r, size); SetEA(e, size, r); end;
-      1: begin r := v and imm; LogicFlags(r, size); SetEA(e, size, r); end;
-      2: begin r := DoSub(v, imm, size, False, True); SetEA(e, size, r); end;
-      3: begin r := DoAdd(v, imm, size, False); SetEA(e, size, r); end;
-      5: begin r := v xor imm; LogicFlags(r, size); SetEA(e, size, r); end;
-      6: DoSub(v, imm, size, False, False);
+      0: begin r := v or imm; LogicFlags(r, size); end;
+      1: begin r := v and imm; LogicFlags(r, size); end;
+      2: r := DoSub(v, imm, size, False, True);
+      3: r := DoAdd(v, imm, size, False);
+      5: begin r := v xor imm; LogicFlags(r, size); end;
+      6:
+        begin
+          DoSub(v, imm, size, False, False);
+          if (e.Kind = ekD) and (size = 2) then FinishIdle(2);
+          Exit;
+        end;
     else
       Illegal;
+      Exit;
     end;
+    if e.Kind = ekD then
+    begin
+      SetEA(e, size, r);
+      if size = 2 then FinishIdle(4);
+    end
+    else WriteBackEA(e, size, r);
   end;
 
   { ---------------- MOVE ---------------- }
   procedure LineMove;
-  var size, smode, sreg, dmode, dreg: Integer; es, ed: TEA; v: LongWord;
+  var size, smode, sreg, dmode, dreg: Integer; es, ed: TEA; v, next: LongWord;
   begin
     case op shr 12 of
       1: size := 0;
@@ -912,11 +1379,45 @@ var
     if not ModeOK(dmode, dreg, EA_DATA_ALT) then begin Illegal; Exit; end;
     es := ResolveEA(smode, sreg, size);
     v := GetEA(es, size);
-    ed := ResolveEA(dmode, dreg, size);
-    { MOVE.L to -(An) writes the low word first, so an odd address faults
-      2 bytes up (as Musashi) }
-    if (size = 2) and (dmode = 4) and ((ed.Addr and 1) <> 0) then OddAccess(ed.Addr + 2, True, Sup, False);
-    SetEA(ed, size, v);                      { flags after the write (an address error leaves them) }
+    if (dmode = 7) and (dreg = 1) and (smode >= 2) and
+      not ((smode = 7) and (sreg = 4)) then
+    begin
+      next := Fetch16;
+      ed.Kind := ekMem;
+      ed.Addr := (next shl 16) or FPrefetchIRC;
+      if (size <> 0) and ((ed.Addr and 1) <> 0) then
+      begin
+        Refill;
+        SetEA(ed, size, v);
+      end
+      else
+      begin
+        SetEA(ed, size, v);
+        Refill;
+      end;
+    end
+    else
+    begin
+      ed := ResolveEAEx(dmode, dreg, size, dmode <> 4);
+      if dmode = 4 then
+      begin
+        if size = 2 then
+        begin
+          next := BusRead16(FPrefetchAU, Sup, True);
+          WriteMemLowFirst(ed.Addr, size, v);
+          FPrefetchIRQ := FPrefetchIRC;
+          FPrefetchIRC := Word(next);
+          Inc(FPrefetchAU, 2);
+          FNPdone := True;
+        end
+        else
+        begin
+          PrefetchNext;
+          WriteMemLowFirst(ed.Addr, size, v);
+        end;
+      end
+      else SetEA(ed, size, v);
+    end;
     LogicFlags(v, size);
   end;
 
@@ -939,10 +1440,7 @@ var
             n := 15 - i;                       { bit 0 = A7 ... bit 15 = D0 }
             addr := addr - inc;
             if n >= 8 then v := A[n - 8] else v := D[n];
-            { long words go low word first (as Musashi): an odd address
-              faults 2 bytes up }
-            if (sz = 2) and ((addr and 1) <> 0) then OddAccess(addr + 2, True, Sup, False);
-            WriteMem(addr, sz, v);
+            WriteMemLowFirst(addr, sz, v);
           end;
         A[reg] := addr;
       end
@@ -969,12 +1467,13 @@ var
         if (mask and (1 shl i)) <> 0 then
         begin
           if (mode = 7) and (reg >= 2) and ((addr and 1) <> 0) then
-            OddAccess(addr, False, Sup, True);   { PC-relative: program space }
+            TimedOddAccess(addr, False, Sup, True);   { PC-relative: program space }
           v := ReadMem(addr, sz);
           if sz = 1 then v := SignExt16(v);
           if i >= 8 then A[i - 8] := v else D[i] := v;
           addr := addr + inc;
         end;
+      ReadMem(addr, 1, (mode = 7) and (reg >= 2));
       if mode = 3 then A[reg] := addr;
     end;
   end;
@@ -991,6 +1490,7 @@ var
       begin                                  { LEA }
         if not ModeOK(mode, reg, EA_CONTROL) then begin Illegal; Exit; end;
         e := ResolveEA(mode, reg, 2);
+        if (mode = 6) or ((mode = 7) and (reg = 3)) then Idle(2);
         A[(op shr 9) and 7] := e.Addr;
       end
       else if (op and $01C0) = $0180 then
@@ -1000,8 +1500,14 @@ var
         bound := SmallInt(Word(GetEA(e, 1)));
         src := SmallInt(Word(D[(op shr 9) and 7]));
         FZ := src = 0; FV := False; FC := False;
-        if (src >= 0) and (src <= bound) then Exit;
+        if (src >= 0) and (src <= bound) then
+        begin
+          Idle(6);
+          Exit;
+        end;
         FN := src < 0;
+        if (src < 0) and (src <= bound) and (Int64(bound) - Int64(src) <= 32767) then Idle(6)
+        else Idle(4);
         Exception_(VEC_CHK, PC);
       end
       else
@@ -1019,18 +1525,26 @@ var
               $0: begin                      { MOVE from SR }
                     if not ModeOK(mode, reg, EA_DATA_ALT) then begin Illegal; Exit; end;
                     e := ResolveEA(mode, reg, 1);
-                    SetEA(e, 1, GetSR);
+                    if (e.Kind = ekMem) and ((e.Addr and 1) = 0) then v := GetEA(e, 1);
+                    if e.Kind = ekD then
+                    begin
+                      SetEA(e, 1, GetSR);
+                      FinishIdle(2);
+                    end
+                    else WriteBackEA(e, 1, GetSR);
                   end;
               $4: begin                      { MOVE to CCR }
                     if not ModeOK(mode, reg, EA_DATA) then begin Illegal; Exit; end;
                     e := ResolveEA(mode, reg, 1);
                     SetCCR(GetEA(e, 1));
+                    ReloadQueue;
                   end;
               $6: begin                      { MOVE to SR }
                     if not ModeOK(mode, reg, EA_DATA) then begin Illegal; Exit; end;
                     if not Sup then begin Privilege; Exit; end;
                     e := ResolveEA(mode, reg, 1);
                     SetSR(GetEA(e, 1));
+                    ReloadQueue;
                   end;
             else
               Illegal;                       { MOVE from CCR is 68010+ }
@@ -1043,27 +1557,47 @@ var
             $0: begin                        { NEGX }
                   v := GetEA(e, size);
                   res := DoSub(0, v, size, True, True);
-                  SetEA(e, size, res);
+                  if e.Kind = ekD then
+                  begin
+                    SetEA(e, size, res);
+                    if size = 2 then FinishIdle(2);
+                  end
+                  else WriteBackEA(e, size, res);
                 end;
             $2: begin                        { CLR }
                   if e.Kind = ekMem then
                   begin                      { 68000 reads first; an odd address faults as the write }
-                    if (size <> 0) and ((e.Addr and 1) <> 0) then OddAccess(e.Addr, True, Sup, False);
+                    if (size <> 0) and ((e.Addr and 1) <> 0) then TimedOddAccess(e.Addr, True, Sup, False);
                     ReadMem(e.Addr, size);
                   end;
-                  SetEA(e, size, 0);
+                  if e.Kind = ekD then
+                  begin
+                    SetEA(e, size, 0);
+                    if size = 2 then FinishIdle(2);
+                  end
+                  else WriteBackEA(e, size, 0);
                   FN := False; FZ := True; FV := False; FC := False;
                 end;
             $4: begin                        { NEG }
                   v := GetEA(e, size);
                   res := DoSub(0, v, size, False, True);
-                  SetEA(e, size, res);
+                  if e.Kind = ekD then
+                  begin
+                    SetEA(e, size, res);
+                    if size = 2 then FinishIdle(2);
+                  end
+                  else WriteBackEA(e, size, res);
                 end;
             $6: begin                        { NOT }
                   v := GetEA(e, size);
                   res := not v;
                   LogicFlags(res, size);
-                  SetEA(e, size, res);
+                  if e.Kind = ekD then
+                  begin
+                    SetEA(e, size, res);
+                    if size = 2 then FinishIdle(2);
+                  end
+                  else WriteBackEA(e, size, res);
                 end;
           end;
         end;
@@ -1079,13 +1613,20 @@ var
                  FV := (not res and $80) <> 0;
                  if (res and $0F) = $0A then res := ((res and $F0) + $10) and $FF;
                  FV := FV and ((res and $80) <> 0);
-                 SetEA(e, 0, res);
+                 if e.Kind = ekD then
+                 begin
+                   SetEA(e, 0, res);
+                   FinishIdle(2);
+                 end
+                 else WriteBackEA(e, 0, res);
                  if res <> 0 then FZ := False;
                  FC := True; FX := True;
                end
                else
                begin
                  FV := False; FC := False; FX := False;
+                 if e.Kind = ekD then FinishIdle(2)
+                 else WriteBackEA(e, 0, 0);
                end;
                FN := (res and $80) <> 0;
              end;
@@ -1099,6 +1640,8 @@ var
              begin                           { PEA }
                if not ModeOK(mode, reg, EA_CONTROL) then begin Illegal; Exit; end;
                e := ResolveEA(mode, reg, 2);
+               if (mode = 6) or ((mode = 7) and (reg = 3)) then Idle(2);
+               if not ((mode = 7) and (reg < 2)) then PrefetchNext;
                Push32(e.Addr);
              end;
           2, 3:
@@ -1129,6 +1672,7 @@ var
             e := ResolveEA(mode, reg, 0);     { TAS }
             v := GetEA(e, 0);
             LogicFlags(v, 0);
+            if e.Kind = ekMem then Idle(2);
             SetEA(e, 0, v or $80);
             Exit;
           end;
@@ -1147,8 +1691,8 @@ var
                    if reg = 7 then
                    begin                     { pushes the decremented A7 }
                      A[7] := A[7] - 4;
-                     if (A[7] and 1) <> 0 then OddAccess(A[7], True, Sup, False);
-                     FBus.Write32(A[7], A[7], Sup);
+                     if (A[7] and 1) <> 0 then TimedOddAccess(A[7], True, Sup, False);
+                     BusWrite32(A[7], A[7], Sup);
                    end
                    else
                      Push32(A[reg]);
@@ -1162,9 +1706,9 @@ var
                                                UNLK A7 reads before it moves, so
                                                a fault leaves A7 as it was }
                      if reg <> 7 then A[7] := addr + 4;
-                     OddAccess(addr, False, Sup, False);
+                     TimedOddAccess(addr, False, Sup, False);
                    end;
-                   v := FBus.Read32(addr, Sup);
+                   v := BusRead32(addr, Sup);
                    A[7] := addr + 4;
                    A[reg] := v;
                  end;
@@ -1172,14 +1716,22 @@ var
               5: if not Sup then Privilege else A[reg] := USP;
               6:
                 case reg of
-                  0: if not Sup then Privilege else FBus.ResetDevices;
+                  0: if not Sup then Privilege
+                     else
+                     begin
+                       FBus.ResetDevices;
+                       Idle(128);
+                     end;
                   1: ;                       { NOP }
                   2: if not Sup then Privilege
                      else
                      begin
-                       w := Fetch16;
+                       w := FPrefetchIRC;
                        SetSR(w);
+                       Idle(4);
                        Stopped := True;
+                       FNPdone := True;
+                       PC := FPrefetchAU;
                      end;
                   3: if not Sup then Privilege
                      else
@@ -1187,14 +1739,14 @@ var
                        w := Pop16;
                        v := Pop32;
                        SetSR(w);
-                       PC := v;
+                       Jump(v);
                      end;
-                  5: PC := Pop32;            { RTS }
+                  5: Jump(Pop32);            { RTS }
                   6: if FV then Exception_(VEC_TRAPV, PC);
                   7: begin                   { RTR }
                        w := Pop16;
                        SetCCR(w);
-                       PC := Pop32;
+                       Jump(Pop32);
                      end;
                 else
                   Illegal;                   { RTD (4) is 68010+ }
@@ -1204,14 +1756,23 @@ var
             end;
           2: begin                           { JSR }
                if not ModeOK(mode, reg, EA_CONTROL) then begin Illegal; Exit; end;
-               e := ResolveEA(mode, reg, 2);
-               Push32(PC);
-               PC := e.Addr;
+               addr := CtrlTarget(mode, reg);
+               v := PC;
+               if mode <> 2 then v := v + 2;
+               if ((A[7] - 4) and 1) <> 0 then
+               begin
+                 PC := v;
+                 Push32(v);
+               end
+               else
+               begin
+                 Jump(addr);
+                 Push32(v);
+               end;
              end;
           3: begin                           { JMP }
                if not ModeOK(mode, reg, EA_CONTROL) then begin Illegal; Exit; end;
-               e := ResolveEA(mode, reg, 2);
-               PC := e.Addr;
+               Jump(CtrlTarget(mode, reg));
              end;
         else
           Illegal;
@@ -1233,18 +1794,37 @@ var
       if mode = 1 then
       begin                                  { DBcc }
         base := PC;
-        w := Fetch16;
-        if not Cond(cc) then
+        w := FPrefetchIRC;
+        if Cond(cc) then
         begin
+          Idle(4);
+          Refill;
+        end
+        else
+        begin
+          Idle(2);
           v := (D[reg] - 1) and $FFFF;
           D[reg] := (D[reg] and $FFFF0000) or v;
-          if v <> $FFFF then PC := base + SignExt16(w);
+          if v <> $FFFF then Jump(base + SignExt16(w))
+          else
+          begin
+            q := base + SignExt16(w);
+            if (q and 1) = 0 then ReadMem(q, 1, True) else Idle(4);
+            Refill;
+          end;
         end;
         Exit;
       end;
       if not ModeOK(mode, reg, EA_DATA_ALT) then begin Illegal; Exit; end;
       e := ResolveEA(mode, reg, 0);          { Scc }
-      if Cond(cc) then SetEA(e, 0, $FF) else SetEA(e, 0, 0);
+      if e.Kind = ekMem then v := GetEA(e, 0);
+      if Cond(cc) then
+      begin
+        if e.Kind = ekD then FinishIdle(2);
+        WriteBackEA(e, 0, $FF);
+      end
+      else
+        WriteBackEA(e, 0, 0);
       Exit;
     end;
     q := (op shr 9) and 7;
@@ -1253,6 +1833,7 @@ var
     begin                                    { ADDQ/SUBQ to An: long, no flags }
       if size = 0 then begin Illegal; Exit; end;
       if (op and $0100) = 0 then A[reg] := A[reg] + q else A[reg] := A[reg] - q;
+      FinishIdle(4);
       Exit;
     end;
     if not ModeOK(mode, reg, EA_DATA_ALT) then begin Illegal; Exit; end;
@@ -1260,24 +1841,39 @@ var
     v := GetEA(e, size);
     if (op and $0100) = 0 then v := DoAdd(v, q, size, False)
     else v := DoSub(v, q, size, False, True);
-    SetEA(e, size, v);
+    if e.Kind = ekD then
+    begin
+      SetEA(e, size, v);
+      if size = 2 then FinishIdle(4);
+    end
+    else WriteBackEA(e, size, v);
   end;
 
   { ---------------- line 6 ---------------- }
   procedure Line6;
-  var cc: Integer; base, disp: LongWord;
+  var cc: Integer; base, disp: LongWord; wordDisp: Boolean;
   begin
     cc := (op shr 8) and $F;
     base := PC;
     disp := op and $FF;
-    if disp = 0 then disp := SignExt16(Fetch16) else disp := SignExt8(disp);
+    wordDisp := disp = 0;
+    if wordDisp then disp := SignExt16(FPrefetchIRC) else disp := SignExt8(disp);
     if cc = 1 then
     begin                                    { BSR }
-      Push32(PC);
-      PC := base + disp;
+      Idle(2);
+      if wordDisp then Push32(base + 2) else Push32(base);
+      Jump(base + disp);
     end
     else if Cond(cc) then
-      PC := base + disp;
+    begin
+      Idle(2);
+      Jump(base + disp);
+    end
+    else
+    begin
+      Idle(4);
+      if wordDisp then Refill;
+    end;
   end;
 
   { ---------------- lines 8 / C (OR, AND, MUL, DIV, ABCD, SBCD, EXG) ---------------- }
@@ -1319,7 +1915,7 @@ var
   end;
 
   procedure LineLogicMulDiv(IsAnd: Boolean);
-  var mode, reg, dn, opm, size: Integer; e, e2: TEA; v, r, q, rm: LongWord;
+  var mode, reg, dn, opm, size: Integer; e: TEA; v, r, q, rm: LongWord;
       dividend, sq, sr2: Int64; sdiv: LongInt; prod: Int64;
   begin
     mode := (op shr 3) and 7; reg := op and 7;
@@ -1342,20 +1938,27 @@ var
             end;
             D[dn] := r;
             LogicFlags(r, 2);
+            FinishIdle(TimingMulCycles(Word(v), opm = 7) - 4);
           end
           else if opm = 3 then
           begin                              { DIVU }
             if v = 0 then
             begin
               FC := False;
+              Idle(4);
               Exception_(VEC_ZERO_DIVIDE, PC);
               Exit;
             end;
-            q := D[dn] div v;
-            rm := D[dn] mod v;
-            if q > $FFFF then begin FV := True; FC := False; Exit; end;
-            D[dn] := (rm shl 16) or q;
-            SetNZ(q, 1); FV := False; FC := False;
+            dividend := D[dn];
+            q := dividend div v;
+            rm := dividend mod v;
+            if q > $FFFF then begin FV := True; FC := False; end
+            else
+            begin
+              D[dn] := (rm shl 16) or q;
+              SetNZ(q, 1); FV := False; FC := False;
+            end;
+            Idle(DivUCycles(LongWord(dividend), v) - 4);
           end
           else
           begin                              { DIVS }
@@ -1363,15 +1966,20 @@ var
             if sdiv = 0 then
             begin
               FC := False;
+              Idle(4);
               Exception_(VEC_ZERO_DIVIDE, PC);
               Exit;
             end;
             dividend := LongInt(D[dn]);
             sq := dividend div sdiv;         { truncates toward zero }
             sr2 := dividend - sq * sdiv;
-            if (sq < -32768) or (sq > 32767) then begin FV := True; FC := False; Exit; end;
-            D[dn] := ((LongWord(sr2) and $FFFF) shl 16) or (LongWord(sq) and $FFFF);
-            SetNZ(LongWord(sq), 1); FV := False; FC := False;
+            if (sq < -32768) or (sq > 32767) then begin FV := True; FC := False; end
+            else
+            begin
+              D[dn] := ((LongWord(sr2) and $FFFF) shl 16) or (LongWord(sq) and $FFFF);
+              SetNZ(LongWord(sq), 1); FV := False; FC := False;
+            end;
+            Idle(DivSCycles(LongInt(dividend), sdiv) - 4);
           end;
         end;
       0, 1, 2:
@@ -1384,6 +1992,7 @@ var
           r := r and SZMASK[size];
           D[dn] := (D[dn] and not SZMASK[size]) or r;
           LogicFlags(r, size);
+          if size = 2 then FinishIdle(LongIdle(mode, reg));
         end;
       4, 5, 6:
         begin
@@ -1395,14 +2004,15 @@ var
               begin
                 r := Bcd(D[dn] and $FF, D[reg] and $FF, IsAnd);
                 D[dn] := (D[dn] and $FFFFFF00) or r;
+                FinishIdle(2);
               end
               else
               begin
-                e := ResolveEA(4, reg, 0);
-                v := GetEA(e, 0);
-                e2 := ResolveEA(4, dn, 0);
-                r := Bcd(GetEA(e2, 0), v, IsAnd);
-                SetEA(e2, 0, r);
+                Idle(2);
+                v := ReadPredec(reg, 0);
+                r := ReadPredec(dn, 0);
+                r := Bcd(r, v, IsAnd);
+                WriteXResult(dn, 0, r);
               end;
             end
             else if IsAnd and (opm = 5) and (mode = 0) then
@@ -1418,7 +2028,11 @@ var
               v := D[dn]; D[dn] := A[reg]; A[reg] := v;
             end
             else
+            begin
               Illegal;
+              Exit;
+            end;
+            if IsAnd and (opm >= 5) then FinishIdle(2);
             Exit;
           end;
           size := opm - 4;
@@ -1427,14 +2041,14 @@ var
           v := GetEA(e, size);
           if IsAnd then r := D[dn] and v else r := D[dn] or v;
           LogicFlags(r, size);
-          SetEA(e, size, r);
+          WriteBackEA(e, size, r);
         end;
     end;
   end;
 
   { ---------------- lines 9 / D (SUB, ADD and friends) ---------------- }
   procedure LineAddSub(IsAdd: Boolean);
-  var mode, reg, dn, opm, size: Integer; e, e2: TEA; v, r: LongWord;
+  var mode, reg, dn, opm, size: Integer; e: TEA; v, r: LongWord;
   begin
     mode := (op shr 3) and 7; reg := op and 7;
     dn := (op shr 9) and 7;
@@ -1448,6 +2062,7 @@ var
           v := GetEA(e, size);
           if size = 1 then v := SignExt16(v);
           if IsAdd then A[dn] := A[dn] + v else A[dn] := A[dn] - v;
+          if size = 1 then FinishIdle(4) else FinishIdle(LongIdle(mode, reg));
         end;
       0, 1, 2:
         begin
@@ -1459,6 +2074,7 @@ var
           if IsAdd then r := DoAdd(D[dn], v, size, False)
           else r := DoSub(D[dn], v, size, False, True);
           D[dn] := (D[dn] and not SZMASK[size]) or r;
+          if size = 2 then FinishIdle(LongIdle(mode, reg));
         end;
     else
       begin
@@ -1470,15 +2086,16 @@ var
             if IsAdd then r := DoAdd(D[dn], D[reg], size, True)
             else r := DoSub(D[dn], D[reg], size, True, True);
             D[dn] := (D[dn] and not SZMASK[size]) or r;
+            if size = 2 then FinishIdle(4);
           end
           else
           begin
-            e := ResolveEA(4, reg, size);
-            v := GetEA(e, size);
-            e2 := ResolveEA(4, dn, size);
-            if IsAdd then r := DoAdd(GetEA(e2, size), v, size, True)
-            else r := DoSub(GetEA(e2, size), v, size, True, True);
-            SetEA(e2, size, r);
+            Idle(2);
+            v := ReadPredec(reg, size);
+            r := ReadPredec(dn, size);
+            if IsAdd then r := DoAdd(r, v, size, True)
+            else r := DoSub(r, v, size, True, True);
+            WriteXResult(dn, size, r);
           end;
           Exit;
         end;
@@ -1487,7 +2104,7 @@ var
         v := GetEA(e, size);
         if IsAdd then r := DoAdd(v, D[dn], size, False)
         else r := DoSub(v, D[dn], size, False, True);
-        SetEA(e, size, r);
+        WriteBackEA(e, size, r);
       end;
     end;
   end;
@@ -1507,6 +2124,7 @@ var
           begin Illegal; Exit; end;
           e := ResolveEA(mode, reg, size);
           DoSub(D[dn], GetEA(e, size), size, False, False);
+          if size = 2 then FinishIdle(2);
         end;
       3, 7:
         begin                                { CMPA }
@@ -1516,6 +2134,7 @@ var
           v := GetEA(e, size);
           if size = 1 then v := SignExt16(v);
           DoSub(A[dn], v, 2, False, False);
+          FinishIdle(2);
         end;
     else
       begin
@@ -1532,7 +2151,12 @@ var
         e := ResolveEA(mode, reg, size);     { EOR }
         r := GetEA(e, size) xor D[dn];
         LogicFlags(r, size);
-        SetEA(e, size, r);
+        if e.Kind = ekD then
+        begin
+          SetEA(e, size, r);
+          if size = 2 then FinishIdle(4);
+        end
+        else WriteBackEA(e, size, r);
       end;
     end;
   end;
@@ -1618,8 +2242,14 @@ var
     FC := c;
     FV := ov;
     SetNZ(v, size);
-    if (op shr 6) and 3 = 3 then SetEA(e, 1, v)
-    else D[reg] := (D[reg] and not mask) or v;
+    if (op shr 6) and 3 = 3 then WriteBackEA(e, 1, v)
+    else
+    begin
+      D[reg] := (D[reg] and not mask) or v;
+      cnt := 2 + 2 * cnt;
+      if size = 2 then Inc(cnt, 2);
+      FinishIdle(cnt);
+    end;
   end;
 
   { The data-dependent cycles Musashi adds to its table, for the 68000,
@@ -1636,7 +2266,7 @@ var
         end
         else if ((op and $FB80) = $4880) and ((op and $38) >= $10) then  { MOVEM }
         begin
-          w := FBus.Fetch16(PC, Sup);
+          w := FPrefetchIRC;
           m := 0;
           for n := 0 to 15 do if ((w shr n) and 1) <> 0 then Inc(m);
           if (op and $40) <> 0 then Result := 8 * m else Result := 4 * m;
@@ -1667,27 +2297,42 @@ var
 
 begin
   FCyc := 0;
-  if Halted then Exit;
+  BeginStep;
+  if Halted then
+  begin
+    EndStep;
+    Exit;
+  end;
   { The hook runs even after STOP, so the machine can deliver an interrupt. }
   if Assigned(Hook) then
     if Hook(Self) then
     begin
       Inc(Steps);
       Inc(FCyc, STOP_CYCLES);
+      Idle(STOP_CYCLES);
+      EndStep;
       Exit;
     end;
-  if Stopped then begin Inc(FCyc, STOP_CYCLES); Exit; end;
+  if Stopped then
+  begin
+    Inc(FCyc, STOP_CYCLES);
+    Idle(STOP_CYCLES);
+    EndStep;
+    Exit;
+  end;
   LastException := 0;
   { Trace (68000 PRM 6.3.8): with T set when an instruction starts, a trace
     exception (vector 9) follows it, pushing the next PC. As in Musashi,
     an instruction that takes another exception is not traced. }
   tracing := (SRHigh and $8000) <> 0;
   FPrevOpPC := FOpPC;
-  FOpPC := PC;
-  FOpFetch := True;
-  op := Fetch16;
+  FOpPC := FPrefetchAU - 4;
+  if (FOpPC and 1) <> 0 then TimedOddAccess(FOpPC, False, Sup, True);
+  PC := FPrefetchAU - 2;
+  op := FPrefetchIRQ;
   FOpFetch := False;
   FOp := op;
+  FNPdone := False;
   Inc(Steps);
   Inc(FCyc, OP_CYCLES[op] + ExtraCycles);
   case op shr 12 of
@@ -1711,7 +2356,16 @@ begin
     $E: LineE;
     $F: LineF;
   end;
-  if tracing and (LastException = 0) then Exception_(VEC_TRACE, PC);
+  if tracing and (LastException = 0) then
+  begin
+    if Stopped then PC := FPrefetchAU
+    else if FNPdone then PC := FPrefetchAU - 4
+    else PC := FPrefetchAU - 2;
+    Exception_(VEC_TRACE, PC);
+  end;
+  if not FNPdone then PrefetchNext;
+  if Stopped then PC := FPrefetchAU else PC := FPrefetchAU - 4;
+  EndStep;
 end;
 
 procedure TM68000.SyncState(S: TStateIO);
@@ -1724,6 +2378,13 @@ begin
   S.Bool(Stopped); S.Bool(Halted);
   S.Q(Steps); S.Q(Cycles); S.I(LastCycles); S.I(LastException);
   S.L(FOpPC); S.W(FOp); S.L(FPrevOpPC); S.Bool(FOpFetch); S.I(FCyc);
+  S.W(FPrefetchIRQ); S.W(FPrefetchIRC); S.L(FPrefetchAU);
+  S.Bool(FPrefetchValid); S.Bool(FNPdone);
+  S.Q(FTimelineCycles);
+  S.I(FStepTimeline); S.I(FStepBus); S.I(FStepInternal);
+  S.I(LastTimelineCycles); S.I(LastBusCycles); S.I(LastInternalCycles);
+  S.I(LastTimingDelta);
+  if not S.Saving then FTimingActive := False;
 end;
 
 end.

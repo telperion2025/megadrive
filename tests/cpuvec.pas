@@ -1,6 +1,6 @@
 { cpuvec - run Musashi-generated single-instruction vectors through TM68000.
 
-  usage: cpuvec <vectors.bin> [max_report]
+  usage: cpuvec <vectors.bin> [max_report [timeline|trace]]
   Vectors use the record layout of the Lisa project's musashi_vectors.c;
   the generator is not bundled. The memory model must match that generator
   (code window at PC, hash elsewhere, write log). }
@@ -20,6 +20,10 @@ type
     USP, SSP, SR, PC: LongWord;
   end;
 
+  TTraceHook = class
+    procedure Log(Cpu: TM68000; const Event: TM68kCycleEvent);
+  end;
+
   TVecBus = class(TM68kBus)
   public
     CodePC: LongWord;
@@ -34,6 +38,17 @@ type
     procedure Write8(Addr: LongWord; Value: Byte; Sup: Boolean); override;
     procedure Write16(Addr: LongWord; Value: Word; Sup: Boolean); override;
   end;
+
+var
+  traceIndex: Integer;
+  traceBase: QWord;
+
+procedure TTraceHook.Log(Cpu: TM68000; const Event: TM68kCycleEvent);
+begin
+  WriteLn('E ', traceIndex, ' ', Event.StartCycle - traceBase, ' ',
+    Ord(Event.BusAccess), ' ', Ord(Event.IsWrite), ' ', Ord(Event.IsProgram), ' ',
+    HexStr(Event.Address, 6), ' ', Event.Size, ' ', Event.Cycles);
+end;
 
 procedure TVecBus.Clear;
 begin
@@ -110,7 +125,9 @@ var
   msg: string;
   failByGroup: array[0..15] of Integer;
   expCyc: LongWord;
-  cycFails: Integer;
+  cycFails, timelineFails: Integer;
+  timelineMode, traceMode: Boolean;
+  traceHook: TTraceHook;
   gotPairs: array of array[0..1] of LongWord;
   tmp0, tmp1: LongWord;
 
@@ -153,15 +170,19 @@ end;
 begin
   if ParamCount < 1 then
   begin
-    WriteLn('usage: cpuvec vectors.bin [max_report]');
+    WriteLn('usage: cpuvec vectors.bin [max_report [timeline|trace]]');
     Halt(2);
   end;
   maxReport := 20;
   if ParamCount > 1 then maxReport := StrToInt(ParamStr(2));
+  timelineMode := (ParamCount > 2) and (ParamStr(3) = 'timeline');
+  traceMode := (ParamCount > 2) and (ParamStr(3) = 'trace');
   F := TFileStream.Create(ParamStr(1), fmOpenRead);
   bus := TVecBus.Create;
   cpu := TM68000.Create(bus);
-  total := 0; fails := 0; skipped := 0; cycFails := 0;
+  traceHook := TTraceHook.Create;
+  if traceMode then cpu.CycleHook := @traceHook.Log;
+  total := 0; fails := 0; skipped := 0; cycFails := 0; timelineFails := 0;
   FillChar(failByGroup, SizeOf(failByGroup), 0);
   while F.Position < F.Size do
   begin
@@ -189,8 +210,13 @@ begin
     cpu.SetSSP(inS.SSP);
     for i := 0 to 7 do cpu.D[i] := inS.D[i];
     for i := 0 to 6 do cpu.A[i] := inS.A[i];
-    cpu.PC := inS.PC;
+    cpu.SetPC(inS.PC);
+    traceIndex := total;
+    traceBase := cpu.TimelineCycles;
     cpu.Run(1);
+    if traceMode then
+      WriteLn('T ', total, ' ', cpu.LastTimelineCycles, ' ', cpu.LastCycles, ' ',
+        expCyc, ' ', cpu.LastException, ' ', cpu.PC);
 
     for i := 0 to 7 do gotS.D[i] := cpu.D[i];
     for i := 0 to 6 do gotS.A[i] := cpu.A[i];
@@ -246,6 +272,12 @@ begin
       msg := Format(' CYCLES(%d vs %d)', [cpu.LastCycles, expCyc]);
       Inc(cycFails);
     end;
+    if timelineMode and not cpu.Halted and (cpu.LastException = 0) and
+      (LongWord(cpu.LastTimelineCycles) <> expCyc) then
+    begin
+      msg := msg + Format(' TIMELINE(%d vs %d)', [cpu.LastTimelineCycles, expCyc]);
+      Inc(timelineFails);
+    end;
 
     { writes: sort ours, compare with Musashi's (first MAXW) }
     SetLength(gotPairs, bus.NW);
@@ -281,8 +313,8 @@ begin
       end;
     end;
   end;
-  WriteLn(Format('%d vectors, %d failed (%d on cycles), %d skipped (Musashi deviations)',
-    [total, fails, cycFails, skipped]));
+  WriteLn(Format('%d vectors, %d failed (%d on cycles, %d on timeline), %d skipped (Musashi deviations)',
+    [total, fails, cycFails, timelineFails, skipped]));
   if fails > 0 then
   begin
     Write('failures by line:');
