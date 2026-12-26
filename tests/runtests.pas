@@ -866,6 +866,26 @@ begin
   V.Free;
 end;
 
+procedure TestInterlace;
+var
+  V: TMegadriveVDP;
+begin
+  V := NewScreen;
+  SetRegister(V, 12, $87);
+  FillChar(V.VRAM[$40], 32, $11);     { 8x16 pattern 1: colour 1 over colour 2 }
+  FillChar(V.VRAM[$60], 32, $22);
+  PutWord(V, $C000, 1);
+  PutSprite(V, 0, 100, 128 + 21, 0, 1);  { sprite Y starts at 256 here }
+  V.Advance(224 * VDP_LINE_CYCLES);
+  Check((V.ReadControl and VDP_STATUS_VBLANK) <> 0, 'interlace reaches V-blank');
+  Check(V.Height = 448, 'interlace height');
+  Check(PixelIs(V, 0, 7, $000E) and PixelIs(V, 0, 8, $00E0) and
+    PixelIs(V, 0, 15, $00E0) and PixelIs(V, 0, 16, 0), 'interlace 8x16 plane pattern');
+  Check(PixelIs(V, 100, 20, 0) and PixelIs(V, 100, 21, $000E) and
+    PixelIs(V, 100, 36, $00E0) and PixelIs(V, 100, 37, 0), 'interlace sprite');
+  V.Free;
+end;
+
 procedure TestSaveState;
 var
   Data: TBytes;
@@ -947,6 +967,7 @@ begin
   Run('interrupt program', @TestInterruptProgram);
   Run('H32 capture', @TestNarrowCapture);
   Run('HV counter', @TestHVCounter);
+  Run('interlace', @TestInterlace);
   Run('save state', @TestSaveState);
   if Failures = 0 then WriteLn(Format('runtests: all %d checks passed', [Checks]))
   else

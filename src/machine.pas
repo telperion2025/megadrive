@@ -495,9 +495,9 @@ end;
 
 procedure TMegadriveMachine.CheckZ80Interrupt;
 begin
-  if (FVDP.Line = FVDP.Height) and (FLastVDPLine <> FVDP.Height) then
+  if (FVDP.Line = FVDP.ActiveLines) and (FLastVDPLine <> FVDP.ActiveLines) then
     Z80Interrupt(FZ80, 1);
-  if ((FVDP.Line = FVDP.Height + 1) or (FVDP.Line = 0)) and
+  if ((FVDP.Line = FVDP.ActiveLines + 1) or (FVDP.Line = 0)) and
     (FLastVDPLine <> FVDP.Line) then
     Z80Interrupt(FZ80, 0);
   FLastVDPLine := FVDP.Line;

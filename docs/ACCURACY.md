@@ -48,8 +48,8 @@ are not mistaken for hardware proof.
   an empty FIFO, because writes complete at once. Mid-frame
   register/CRAM changes do not have hardware-exact dot timing, although CPU
   accesses now occur at their event-start timestamps.
-- Interlace currently duplicates lines instead of reproducing interlace field
-  behavior and exact vertical timing.
+- Double-resolution interlace draws both fields every frame instead of
+  alternating them, and does not add the extra half line.
 - H/V counter readback is approximated from the current line and line cycle.
 - Sprite collision and overflow are simplified. Shadow/highlight mode is
   implemented, with approximate output levels.
