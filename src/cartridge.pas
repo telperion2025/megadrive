@@ -91,7 +91,13 @@ begin
   FRegion := USA;
   FHeaderOffset := MD_ROM_HEADER_OFFSET;
   Normalize(Data, LowerCase(Extension));
-  if (Length(FData) < MD_ROM_HEADER_OFFSET + 4) or Odd(Length(FData)) then
+  { Some dumps end on an odd byte; the bus is 16 bits wide. }
+  if Odd(Length(FData)) then
+  begin
+    SetLength(FData, Length(FData) + 1);
+    FData[High(FData)] := $FF;
+  end;
+  if Length(FData) < MD_ROM_HEADER_OFFSET + 4 then
     raise EMDCartridge.Create('Invalid Mega Drive ROM size');
   FValidHeader := HeaderText(FHeaderOffset, 4) = 'SEGA';
   if not FValidHeader and (Length(FData) >= MD_ROM_ALTERNATE_HEADER_OFFSET + 4) and

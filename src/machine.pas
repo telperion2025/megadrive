@@ -595,9 +595,10 @@ begin
   try
     Header := AnsiString(Format('P6'#10'%d %d'#10'255'#10, [FVDP.Width, FVDP.Height]));
     Stream.WriteBuffer(Header[1], Length(Header));
+    { Rows are VDP_MAX_WIDTH apart whatever the display width. }
     for I := 0 to FVDP.Width * FVDP.Height - 1 do
     begin
-      Pixel := FVDP.Pixels[I];
+      Pixel := FVDP.Pixels[I div FVDP.Width * VDP_MAX_WIDTH + I mod FVDP.Width];
       RGB[0] := (Pixel shr 16) and $FF;
       RGB[1] := (Pixel shr 8) and $FF;
       RGB[2] := Pixel and $FF;

@@ -5,7 +5,7 @@ unit mdfrontend;
 interface
 
 uses
-  SysUtils, Math, machine, input, audio, sdl2lib;
+  SysUtils, Math, machine, vdp, input, audio, sdl2lib;
 
 type
   TMDFrontendAction = (faNone, faQuit, faSaveState, faLoadState, faReset);
@@ -263,7 +263,7 @@ begin
   QueueAudio;
   EnsureTexture;
   if SDL_UpdateTexture(FTexture, nil, @FMachine.VDP.Pixels[0],
-    FTextureWidth * SizeOf(LongWord)) <> 0 then
+    VDP_MAX_WIDTH * SizeOf(LongWord)) <> 0 then
     raise Exception.Create('SDL_UpdateTexture: ' + SDLError);
   SDL_GetRendererOutputSize(FRenderer, @OutputW, @OutputH);
   ScaleFactor := Min(OutputW / FTextureWidth, OutputH / FTextureHeight);

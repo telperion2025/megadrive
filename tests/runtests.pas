@@ -822,6 +822,34 @@ begin
   M.Free;
 end;
 
+procedure TestNarrowCapture;
+var
+  Data: TBytes;
+  M: TMegadriveMachine;
+  FileName: string;
+  F: TFileStream;
+  RGB: array[0..2] of Byte;
+begin
+  FileName := GetTempFileName('', 'ppm');
+  BuildBootROM(Data);
+  SetLength(Data, Length(Data) + 1);
+  M := TMegadriveMachine.Create(TMDCartridge.Create(Data, '.bin'));
+  try
+    Check(Length(M.Cartridge.Data) = $10002, 'odd ROM length is padded');
+    M.RunFrame;
+    M.VDP.Pixels[VDP_MAX_WIDTH] := $FF123456;
+    M.SavePPM(FileName);
+    F := TFileStream.Create(FileName, fmOpenRead);
+    F.Position := F.Size - (223 * 256) * 3;
+    F.ReadBuffer(RGB, 3);
+    F.Free;
+    Check((RGB[0] = $12) and (RGB[1] = $34) and (RGB[2] = $56), 'H32 capture row stride');
+  finally
+    M.Free;
+    DeleteFile(FileName);
+  end;
+end;
+
 procedure TestSaveState;
 var
   Data: TBytes;
@@ -901,6 +929,7 @@ begin
   Run('DMA stall', @TestDMAStall);
   Run('damaged state', @TestDamagedState);
   Run('interrupt program', @TestInterruptProgram);
+  Run('H32 capture', @TestNarrowCapture);
   Run('save state', @TestSaveState);
   if Failures = 0 then WriteLn(Format('runtests: all %d checks passed', [Checks]))
   else
