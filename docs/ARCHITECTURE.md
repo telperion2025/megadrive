@@ -3,16 +3,18 @@
 ## Machine scheduler
 
 `TMegadriveMachine` owns the cartridge, mapper, 68000, Z80, VDP, audio,
-controllers, 64 KiB work RAM, and 8 KiB Z80 RAM. Emulation advances one 68000
-instruction at a time:
+controllers, 64 KiB work RAM, and 8 KiB Z80 RAM. Emulation advances from 68000
+cycle events rather than charging a whole instruction at its end:
 
 1. The CPU hook delivers pending VDP interrupts when the current mask allows.
-2. The 68000 executes one instruction.
-3. Its cycle count is multiplied by seven and supplied to the VDP master clock.
-4. The Z80 catches up using 15 master clocks per Z80 cycle unless reset or bus
-   requested.
-5. Audio, controller timeouts, and Z80 interrupt transitions catch up to the
-   same master time.
+2. Each bus or internal event carries a start timestamp and duration. Before a
+   device access, the machine catches up to that event's start time.
+3. The VDP advances at seven master clocks per 68000 clock. The Z80 catches up
+   using 15 master clocks per Z80 cycle unless reset or bus requested.
+4. Audio, controller timeouts, and Z80 interrupt transitions catch up to the
+   same master time. Direct Z80 and VDP DMA bus helpers do not recursively
+   emit 68000 events.
+5. At the instruction boundary, the machine catches up through the final event.
 
 NTSC uses a 53,693,175 Hz master clock and 262 lines. PAL uses 53,203,424 Hz
 and 313 lines. A VDP line is 3,420 master clocks. The current frame targets
@@ -39,8 +41,16 @@ state and save-file handling.
 
 The 68000 is the Lisa project's MIT-licensed Pascal interpreter. It models
 24-bit addresses, supervisor/user stack pointers, exceptions, trace, stop/halt,
-and instruction timing. `cycles68k.inc` contains Musashi-derived base tables;
-the core adds data-dependent timing. `m68k_bcd.pas` supplies the Atari
+and instruction timing. A two-word prefetch queue (`IRQ`, `IRC`, and `AU`)
+feeds opcode and extension fetches. Bus accesses emit four-clock events with
+address, width, direction, and program/data space; long accesses emit two word
+events. Internal operations emit separate timestamped events in hardware order.
+
+`cycles68k.inc` contains Musashi-derived base tables and `LastCycles` retains
+those compatible instruction totals. The independent `LastTimelineCycles`,
+`LastBusCycles`, and `LastInternalCycles` describe the event timeline, including
+data-dependent divide, multiply, and shift timing. Timing algorithms adapted
+from go-chip-m68k retain its MIT notice. `m68k_bcd.pas` supplies the Atari
 ST/PaCifiST packed-BCD implementation for valid BCD operands.
 
 The Z80 is the RetroTuneFPC/RetroMul core. Callback functions connect it to Z80
@@ -80,9 +90,10 @@ whether reads come from the pad or the programmed I/O value.
 
 `TStateIO` provides tagged, versioned streams. Each device serializes its own
 state in both directions. The machine header contains `MDSTATE`, a version, ROM
-size, and an FNV-1a 64-bit ROM fingerprint. Sections cover the machine, CPU,
-cartridge, mapper, VDP, audio, and input. Callbacks and object pointers are not
-serialized; they remain attached to the running machine.
+size, and an FNV-1a 64-bit ROM fingerprint. Version 2 sections cover the
+machine's CPU clock base, CPU prefetch queue and timeline counters, cartridge,
+mapper, VDP, audio, and input. Callbacks and object pointers are not serialized;
+they remain attached to the running machine.
 
 Some highly regular device records are stored in their native host layout.
 States are therefore intentionally restricted to the same emulator version and
@@ -99,7 +110,9 @@ SDL ticks and delay when presentation does not already block for vsync.
 ## Tests
 
 - `tests/cpuexc.pas`: directed interrupt, exception, and address-wrap checks
-- `tests/cpuvec.pas`: Musashi binary-vector differential runner
+- `tests/cpuvec.pas`: Musashi binary-vector differential runner, with optional
+  timeline and bus-event trace modes
+- `tests/cputiming.pas`: directed exact timestamp and bus-order checks
 - `tests/runtests.pas`: BCD, ROM/SMD, SRAM, mapper, VDP, DMA, rendering, input,
   Z80, audio, machine boot, and deterministic save-state tests
 - `tests/bootrom.pas`: shared synthetic 68000/VDP boot program

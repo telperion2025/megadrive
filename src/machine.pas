@@ -24,12 +24,14 @@ type
     FRAM: array[0..65535] of Byte;
     FZRAM: array[0..8191] of Byte;
     FMasterClock, FLines: Integer;
-    FZ80Time, FFrameTarget: Int64;
+    FZ80Time, FFrameTarget, FCPUBaseTime: Int64;
     FBusRequested, FZReset: Boolean;
     FZBank: Cardinal;
     FFrameNumber: QWord;
     FLastVDPLine: Integer;
     function CPUHook(Cpu: TM68000): Boolean;
+    procedure CPUCycle(Cpu: TM68000; const Event: TM68kCycleEvent);
+    procedure AdvanceMachine(Target: Int64);
     function VDPRead(Address: Cardinal): Word;
     function ReadZ80(Address: Word): Byte;
     procedure WriteZ80(Address: Word; Value: Byte);
@@ -123,6 +125,7 @@ begin
   FZ80Callbacks.PortReadCallback := @Z80ReadCallback;
   FZ80Callbacks.PortWriteCallback := @Z80WriteCallback;
   FCPU.Hook := @CPUHook;
+  FCPU.CycleHook := @CPUCycle;
   Reset;
 end;
 
@@ -156,11 +159,13 @@ begin
   FZBank := 0;
   FFrameNumber := 0;
   FLastVDPLine := 0;
+  FCPUBaseTime := 0;
   FCPU.Reset;
 end;
 
 procedure TMegadriveMachine.ResetMainCPU;
 begin
+  FCPUBaseTime := FVDP.MasterTime;
   FCPU.Reset;
 end;
 
@@ -447,6 +452,24 @@ begin
   Result := False;
 end;
 
+procedure TMegadriveMachine.AdvanceMachine(Target: Int64);
+var
+  Delta: Int64;
+begin
+  if Target <= FVDP.MasterTime then Exit;
+  Delta := Target - FVDP.MasterTime;
+  FVDP.Advance(Delta);
+  SyncZ80(FVDP.MasterTime);
+  FAudio.Advance(FVDP.MasterTime);
+  FInput.Advance(FVDP.MasterTime, FMasterClock);
+  CheckZ80Interrupt;
+end;
+
+procedure TMegadriveMachine.CPUCycle(Cpu: TM68000; const Event: TM68kCycleEvent);
+begin
+  AdvanceMachine(FCPUBaseTime + Int64(Event.StartCycle) * 7);
+end;
+
 procedure TMegadriveMachine.CheckZ80Interrupt;
 begin
   if (FVDP.Line = FVDP.Height) and (FLastVDPLine <> FVDP.Height) then
@@ -458,17 +481,10 @@ begin
 end;
 
 procedure TMegadriveMachine.RunInstruction;
-var
-  Cycles: Integer;
 begin
   FCPU.Run(1);
-  Cycles := FCPU.LastCycles;
-  if Cycles <= 0 then Cycles := 4;
-  FVDP.Advance(Cycles * 7);
-  SyncZ80(FVDP.MasterTime);
-  FAudio.Advance(FVDP.MasterTime);
-  FInput.Advance(FVDP.MasterTime, FMasterClock);
-  CheckZ80Interrupt;
+  if FCPU.Halted then AdvanceMachine(FVDP.MasterTime + 28)
+  else AdvanceMachine(FCPUBaseTime + Int64(FCPU.TimelineCycles) * 7);
 end;
 
 procedure TMegadriveMachine.RunInstructions(Count: QWord);
@@ -497,6 +513,7 @@ end;
 procedure TMegadriveMachine.PulseLevel7;
 begin
   FCPU.Interrupt(7);
+  AdvanceMachine(FCPUBaseTime + Int64(FCPU.TimelineCycles) * 7);
 end;
 
 procedure TMegadriveMachine.SetInput(Port: Integer; Buttons: TMDButtons);
@@ -575,6 +592,7 @@ begin
   S.I(FLines);
   S.I64(FZ80Time);
   S.I64(FFrameTarget);
+  S.I64(FCPUBaseTime);
   S.Bool(FBusRequested);
   S.Bool(FZReset);
   S.L(FZBank);

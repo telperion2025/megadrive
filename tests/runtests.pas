@@ -351,6 +351,50 @@ begin
   A.Free;
 end;
 
+type
+  TTimingMachine = class(TMegadriveMachine)
+  public
+    MonitorReads: Boolean;
+    ReadCount: Integer;
+    FirstReadTime: Int64;
+    function Read16(Addr: LongWord; Sup: Boolean): Word; override;
+  end;
+
+function TTimingMachine.Read16(Addr: LongWord; Sup: Boolean): Word;
+begin
+  if MonitorReads then
+  begin
+    if ReadCount = 0 then FirstReadTime := VDP.MasterTime;
+    Inc(ReadCount);
+  end;
+  Result := inherited Read16(Addr, Sup);
+end;
+
+procedure TestMachineEventClock;
+var
+  Data: TBytes;
+  ROM: TMDCartridge;
+  M: TTimingMachine;
+begin
+  BuildBootROM(Data);
+  Data[$200] := $4E;
+  Data[$201] := $71;
+  Data[$202] := $60;
+  Data[$203] := $FE;
+  ROM := TMDCartridge.Create(Data, '.bin');
+  M := TTimingMachine.Create(ROM);
+  try
+    M.MonitorReads := True;
+    M.RunInstruction;
+    Check(M.ReadCount > 0, 'machine event read observed');
+    Check(M.FirstReadTime = 0, 'machine read uses event-start clock');
+    Check(M.CPU.LastTimelineCycles = 4, 'machine NOP timeline');
+    Check(M.VDP.MasterTime = 28, 'machine advances to instruction end');
+  finally
+    M.Free;
+  end;
+end;
+
 procedure TestMachine;
 var
   Data: TBytes;
@@ -443,6 +487,7 @@ begin
   Run('input', @TestInput);
   Run('Z80', @TestZ80);
   Run('audio', @TestAudio);
+  Run('machine event clock', @TestMachineEventClock);
   Run('machine', @TestMachine);
   Run('save state', @TestSaveState);
   if Failures = 0 then WriteLn(Format('runtests: all %d checks passed', [Checks]))

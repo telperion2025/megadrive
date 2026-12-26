@@ -20,6 +20,17 @@ Reused material:
 Modifications include Mega Drive memory mapping and interrupts, BCD routine
 integration, save-state sections, SDL library configuration, and build fixes.
 
+go-chip-m68k
+------------
+Source: https://github.com/user-none/go-chip-m68k
+Copyright (c) 2026 John Schember. MIT License; see go-chip-m68k-MIT.txt.
+
+src/m68k.pas adapts prefetch-queue, internal-clock, final-prefetch, effective
+address, branch, multiply/divide, shift, and read-modify-write timing
+algorithms. tests/cputiming.pas records directed expected bus traces. The Go
+implementation describes its timing as cycle-approximate; it is a reference,
+not evidence of physical-hardware accuracy. No Go source is bundled here.
+
 Musashi
 -------
 Source: https://github.com/kstenerud/Musashi
@@ -56,8 +67,8 @@ Hardware models and algorithms were adapted in:
 - src/HW.Arithmetic.pas, src/HW.Sound.YamahaFM.pas, and src/HW.Sound.YM2612.pas
 - src/MD.Arithmetic.pas and src/MD.Z80.pas
 
-Modifications include Free Pascal compatibility, a smaller instruction-driven
-machine scheduler, save-state support, and Mega Drive test coverage.
+Modifications include Free Pascal compatibility, CPU-event-driven machine
+scheduling, save-state support, and Mega Drive test coverage.
 
 RetroTuneFPC
 ------------

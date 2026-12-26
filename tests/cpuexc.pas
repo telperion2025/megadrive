@@ -94,7 +94,7 @@ begin
       Cpu.Halted := False; Cpu.Stopped := False;
       Cpu.SetSR($2000 or (mask shl 8) or $05);
       Cpu.SetSSP($8000);
-      Cpu.PC := $2000;
+      Cpu.SetPC($2000);
       Cpu.Interrupt(level);
       want := (level > mask) or (level = 7);
       taken := Cpu.PC = $10000 + LongWord(level) * $100;
@@ -114,7 +114,7 @@ begin
   Cpu.SetSR($8000 or $0300);
   Cpu.SetSSP($8000);
   Cpu.SetUSP($6000);
-  Cpu.PC := $2000;
+  Cpu.SetPC($2000);
   Cpu.Interrupt(4);
   Check((Cpu.GetSR and $A700) = $2400, 'from user mode: S set, T cleared, mask 4');
   Check((Cpu.GetUSP = $6000) and (Cpu.A[7] = $8000 - 6), 'USP kept, frame on the SSP');
@@ -122,7 +122,7 @@ begin
 
   { a STOPped CPU wakes on an interrupt above the mask }
   W16($3000, $4E72); W16($3002, $2100);        { STOP #$2100 }
-  Cpu.SetSR($2700); Cpu.SetSSP($8000); Cpu.PC := $3000;
+  Cpu.SetSR($2700); Cpu.SetSSP($8000); Cpu.SetPC($3000);
   Cpu.Run(1);
   Check(Cpu.Stopped, 'STOP');
   Cpu.Interrupt(1);
@@ -138,25 +138,25 @@ begin
   Cpu.SetSR($2700); Cpu.SetSSP($8000);
   { LEA d16(PC),A0 at $FFFFF0: $FFFFF2 + $20 = $1000012, i.e. $000012 }
   W16($FFFFF0, $41FA); W16($FFFFF2, $0020);
-  Cpu.PC := $FFFFF0;
+  Cpu.SetPC($FFFFF0);
   Cpu.Run(1);
   Check((Cpu.A[0] and $FFFFFF) = $000012, 'LEA d16(PC) past the top wraps to $000012');
   { MOVE.W d16(PC),D0 reads across the wrap }
   W16($000040, $BEEF);
   W16($FFFFF8, $303A); W16($FFFFFA, $0046);    { $FFFFFA + $46 = $1000040 }
-  Cpu.PC := $FFFFF8;
+  Cpu.SetPC($FFFFF8);
   Cpu.Run(1);
   Check((Cpu.D[0] and $FFFF) = $BEEF, 'MOVE.W d16(PC),D0 reads $000040');
   { BRA.S forward from the top of memory }
   W16($FFFFFC, $6010);                         { BRA.S +$10: $FFFFFE + $10 }
   W16($00000E, $4E71);
-  Cpu.PC := $FFFFFC;
+  Cpu.SetPC($FFFFFC);
   Cpu.Run(1);
   Check((Cpu.PC and $FFFFFF) = $00000E, 'BRA.S from $FFFFFC lands at $00000E');
   { JSR d16(PC) backwards from low memory, return address pushed }
   W16($000100, $4EBA); W16($000102, $FE00);    { $000102 - $200 = $FFFFFF02 }
   W16($FFFF02, $4E75);                         { RTS }
-  Cpu.PC := $000100;
+  Cpu.SetPC($000100);
   Cpu.SetSSP($8000);
   Cpu.Run(1);
   Check((Cpu.PC and $FFFFFF) = $FFFF02, 'JSR d16(PC) back from $000100 lands at $FFFF02');
@@ -165,7 +165,7 @@ begin
   Check((Cpu.PC and $FFFFFF) = $000104, 'RTS comes back');
   { the instruction fetch itself wraps: a NOP at $FFFFFE runs on to $000000 }
   W16($FFFFFE, $4E71);
-  Cpu.PC := $FFFFFE;
+  Cpu.SetPC($FFFFFE);
   Cpu.Run(1);
   Check((Cpu.PC and $FFFFFF) = $000000, 'a NOP at $FFFFFE runs on to $000000');
 end;
@@ -176,13 +176,13 @@ begin
   W32(9 * 4, $20000);
   W32(3 * 4, $30000);
   W16($2000, $7005);                           { MOVEQ #5,D0 }
-  Cpu.SetSR($A700); Cpu.SetSSP($8000); Cpu.PC := $2000;
+  Cpu.SetSR($A700); Cpu.SetSSP($8000); Cpu.SetPC($2000);
   Cpu.Run(1);
   Check((Cpu.D[0] = 5) and (Cpu.PC = $20000) and (Cpu.LastException = 9), 'a traced MOVEQ then vector 9');
   Check((Bus.Read16(Cpu.A[7], True) = $A700) and (R32(Cpu.A[7] + 2) = $2002) and
         ((Cpu.GetSR and $8000) = 0), 'frame: SR with T, the next PC; T off in the handler');
   W16($2100, $3010);                           { MOVE.W (A0),D0 }
-  Cpu.SetSR($2700); Cpu.SetSSP($8000); Cpu.PC := $2100; Cpu.A[0] := $4001;
+  Cpu.SetSR($2700); Cpu.SetSSP($8000); Cpu.SetPC($2100); Cpu.A[0] := $4001;
   Cpu.Run(1);
   Check((Cpu.PC = $30000) and (Cpu.LastException = 3), 'MOVE.W from an odd address: vector 3');
   Check((Cpu.A[7] = $8000 - 14) and (Bus.Read16(Cpu.A[7], True) = $15) and
@@ -192,13 +192,13 @@ begin
   { UNLK A7 with A7 odd, in user mode: the read faults before A7 moves, so
     USP is as it was (it used to move by 4 first, as UNLK An does) }
   W16($2200, $4E5F);                           { UNLK A7 }
-  Cpu.SetSR($0000); Cpu.SetSSP($8000); Cpu.SetUSP($5001); Cpu.PC := $2200;
+  Cpu.SetSR($0000); Cpu.SetSSP($8000); Cpu.SetUSP($5001); Cpu.SetPC($2200);
   Cpu.Run(1);
   Check((Cpu.PC = $30000) and (Cpu.LastException = 3), 'UNLK A7, A7 odd: vector 3');
   Check(Cpu.GetUSP = $5001, 'UNLK A7, A7 odd: USP unchanged');
   { UNLK A6 with A6 odd: A7 takes A6 + 4 first, as on Musashi }
   W16($2300, $4E5E);                           { UNLK A6 }
-  Cpu.SetSR($0000); Cpu.SetSSP($8000); Cpu.SetUSP($6000); Cpu.A[6] := $5003; Cpu.PC := $2300;
+  Cpu.SetSR($0000); Cpu.SetSSP($8000); Cpu.SetUSP($6000); Cpu.A[6] := $5003; Cpu.SetPC($2300);
   Cpu.Run(1);
   Check((Cpu.LastException = 3) and (Cpu.GetUSP = $5007), 'UNLK A6, A6 odd: A7 = A6 + 4');
 end;

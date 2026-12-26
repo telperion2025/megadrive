@@ -17,7 +17,7 @@ uses SysUtils, Classes;
 
 const
   STATE_MAGIC = 'MDSTATE';
-  STATE_VERSION = 1;
+  STATE_VERSION = 2;
 
 type
   EStateError = class(Exception);

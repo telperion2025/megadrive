@@ -5,13 +5,18 @@ Motorola 68000 core derived from the Lisa emulator, a Z80 core, VDP rendering
 and DMA, cartridge mappers, two-controller input, YM2612/SN76489 audio, save
 states, a headless runner, and a dynamically loaded SDL2 frontend.
 
-The emulator is verified with synthetic hardware tests and 100,000 random
-Musashi CPU vectors. It is not yet cycle-accurate, and compatibility with
-commercial games has not been established. See [docs/ACCURACY.md](docs/ACCURACY.md).
+The emulator is verified with synthetic hardware tests, directed bus-timing
+checks, and 100,000 random Musashi CPU vectors. The 68000 has timestamped
+bus/internal events and a two-word prefetch queue; hardware advances at those
+event boundaries. The complete machine is not hardware-proven cycle-accurate,
+and commercial-game compatibility has not been established. See
+[docs/ACCURACY.md](docs/ACCURACY.md).
 
 ## Features
 
 - 68000 instructions, exceptions, interrupt masks, and cycle counting
+- Two-word 68000 prefetch queue with four-clock bus events and internal-clock timing
+- Event-driven VDP, Z80, audio, and controller synchronization
 - Z80 execution with 68000 bus request/reset and banked cartridge access
 - H32/H40, 224/240-line NTSC/PAL VDP modes
 - Plane A/B, window, sprites, scrolling, CRAM/VSRAM, and memory/fill/copy DMA
@@ -45,8 +50,8 @@ make
 make check
 ```
 
-`make check` runs the CPU exception tests, the hardware regression suite, and
-a headless CLI smoke test. To exercise the SDL frontend using dummy video and
+`make check` runs the CPU exception tests, directed bus-timing tests, the
+hardware regression suite, and a headless CLI smoke test. To exercise the SDL frontend using dummy video and
 audio drivers:
 
 ```sh
@@ -116,7 +121,7 @@ cross-version archive format.
 - `src/m68k.pas`, `src/cycles68k.inc`: Lisa-derived 68000 core and timing tables
 - `src/m68k_bcd.pas`: PaCifiST/Atari ST packed-BCD routines
 - `src/MD.Z80.pas`: Mega Drive Z80 core
-- `src/machine.pas`: memory map and instruction-driven hardware scheduler
+- `src/machine.pas`: memory map and CPU-event-driven hardware scheduler
 - `src/vdp.pas`: VDP ports, DMA, timing, and renderer
 - `src/cartridge.pas`, `src/mapper.pas`: ROM loading, SRAM, and banking
 - `src/audio.pas`, `src/psg.pas`, `src/HW.Sound.*.pas`: audio devices and mixer
@@ -139,12 +144,15 @@ make smoke-sdl
 The Pascal vector runner can also be built with `make build/cpuvec` and run as
 `build/cpuvec vectors.bin`. During development, two independent 50,000-vector
 runs covering normal instructions and trace/address-error cases completed with
-zero mismatches in registers, flags, writes, PCs, and cycle counts.
+zero mismatches in registers, flags, writes, PCs, and Musashi-compatible cycle
+counts. `build/cputiming` separately checks exact bus-event timestamps and
+ordering; the independent timeline can differ from `LastCycles` for instructions
+such as DIVU, whose hardware time is data-dependent.
 
 ## Licensing
 
 Original integration code is under Apache License 2.0. Reused Lisa, Musashi,
-PaCifiST, RetroMul, RetroTuneFPC, and trueLMAO material retains its original
-MIT or Apache terms. See [NOTICE](NOTICE), [LICENSE](LICENSE), and
+go-chip-m68k, PaCifiST, RetroMul, RetroTuneFPC, and trueLMAO material retains
+its original MIT or Apache terms. See [NOTICE](NOTICE), [LICENSE](LICENSE), and
 [`third_party/licenses/`](third_party/licenses/) for file-by-file attribution
 and modification notices.
