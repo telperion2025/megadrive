@@ -22,6 +22,11 @@ const
   VDP_STATUS_COLLISION = $0020;
   VDP_STATUS_OVERFLOW = $0040;
   VDP_STATUS_VINT = $0080;
+  VDP_STATUS_FIFO_EMPTY = $0200;
+
+  { Each line starts with horizontal blanking; active display follows. }
+  VDP_HBLANK_END = 860;
+  VDP_RENDER_CYCLE = 1710;
 
 type
   TVDPReadWord = function(Address: Cardinal): Word of object;
@@ -37,7 +42,7 @@ type
     FLine, FLineCycle: Integer;
     FHIntCounter: Integer;
     FVIntPending, FHIntPending: Boolean;
-    FHBlankSent, FHIntSent, FRendered, FVBlankSent: Boolean;
+    FRendered, FVBlankSent: Boolean;
     FFrameReady: Boolean;
     FWidth, FHeight, FLines: Integer;
     FPalette: array[0..63] of LongWord;
@@ -52,11 +57,14 @@ type
     procedure LoadReadBuffer;
     function DMALength: Cardinal;
     procedure StartDMA;
+    procedure FinishDMA(SourceWord: Cardinal);
     procedure MemoryDMA;
     procedure CopyDMA;
     procedure FillDMA(Value: Word);
     function PlaneWidthCells: Integer;
     function PlaneHeightCells: Integer;
+    function WindowWidthCells: Integer;
+    function SpriteTableAddress: Cardinal;
     function PlaneAddress(Plane: Integer): Cardinal;
     function HScroll(Plane, Y, X: Integer): Integer;
     function VScroll(Plane, X: Integer): Integer;
@@ -143,8 +151,6 @@ begin
   FHIntCounter := 0;
   FVIntPending := False;
   FHIntPending := False;
-  FHBlankSent := False;
-  FHIntSent := False;
   FRendered := False;
   FVBlankSent := False;
   FFrameReady := False;
@@ -219,6 +225,7 @@ end;
 
 function TMegadriveVDP.ReadData: Word;
 begin
+  FControlPending := False;
   Result := FReadBuffer;
   IncrementAddress;
   LoadReadBuffer;
@@ -226,8 +233,14 @@ end;
 
 function TMegadriveVDP.ReadControl: Word;
 begin
-  Result := FStatus;
-  FStatus := FStatus and not VDP_STATUS_VINT;
+  { Reading status abandons a half-written command. Writes complete at once
+    here, so the FIFO is always empty. }
+  FControlPending := False;
+  Result := FStatus or VDP_STATUS_FIFO_EMPTY;
+  if (FRegs[1] and $40) = 0 then Result := Result or VDP_STATUS_VBLANK;
+  if FLineCycle < VDP_HBLANK_END then Result := Result or VDP_STATUS_HBLANK;
+  FStatus := FStatus and not (VDP_STATUS_VINT or VDP_STATUS_COLLISION or
+    VDP_STATUS_OVERFLOW);
 end;
 
 function TMegadriveVDP.ReadHV: Word;
@@ -260,6 +273,17 @@ begin
   if Result = 0 then Result := $10000;
 end;
 
+procedure TMegadriveVDP.FinishDMA(SourceWord: Cardinal);
+begin
+  { The length counts down to zero and the 16-bit source counter advances. }
+  FRegs[19] := 0;
+  FRegs[20] := 0;
+  FRegs[21] := SourceWord and $FF;
+  FRegs[22] := (SourceWord shr 8) and $FF;
+  FStatus := FStatus and not VDP_STATUS_DMA;
+  FControlCode := FControlCode and not $20;
+end;
+
 procedure TMegadriveVDP.MemoryDMA;
 var
   Count, Source: Cardinal;
@@ -275,11 +299,11 @@ begin
     if Assigned(OnReadWord) then Value := OnReadWord(Source);
     WriteTargetWord(FControlAddress, Value);
     IncrementAddress;
-    Inc(Source, 2);
+    { Only the low 16 bits of the word address count, so DMA wraps at 128 KiB. }
+    Source := (Source and $FE0000) or ((Source + 2) and $1FFFF);
     Dec(Count);
   end;
-  FStatus := FStatus and not VDP_STATUS_DMA;
-  FControlCode := FControlCode and not $20;
+  FinishDMA(Source shr 1);
 end;
 
 procedure TMegadriveVDP.CopyDMA;
@@ -298,8 +322,7 @@ begin
     Source := (Source + 1) and $FFFF;
     Dec(Count);
   end;
-  FStatus := FStatus and not VDP_STATUS_DMA;
-  FControlCode := FControlCode and not $20;
+  FinishDMA(Source);
 end;
 
 procedure TMegadriveVDP.FillDMA(Value: Word);
@@ -312,15 +335,14 @@ begin
   begin
     case (FControlCode shr 1) and 7 of
       0, 3, 6:
-        VRAM[FControlAddress and $FFFF] := Value shr 8;
+        VRAM[(FControlAddress and $FFFF) xor 1] := Value shr 8;
     else
       WriteTargetWord(FControlAddress, Value);
     end;
     IncrementAddress;
     Dec(Count);
   end;
-  FStatus := FStatus and not VDP_STATUS_DMA;
-  FControlCode := FControlCode and not $20;
+  FinishDMA(FRegs[21] or (Cardinal(FRegs[22]) shl 8));
 end;
 
 procedure TMegadriveVDP.StartDMA;
@@ -333,15 +355,15 @@ end;
 
 procedure TMegadriveVDP.WriteData(Value: Word);
 begin
+  FControlPending := False;
+  if (FControlCode and 1) <> 0 then WriteTargetWord(FControlAddress, Value);
+  IncrementAddress;
   if FDMAFillPending then
   begin
     FDMAFillPending := False;
     FillDMA(Value);
     Exit;
   end;
-  if (FControlCode and 1) <> 0 then WriteTargetWord(FControlAddress, Value);
-  IncrementAddress;
-  FControlPending := False;
   LoadReadBuffer;
 end;
 
@@ -367,7 +389,6 @@ begin
     case Reg of
       1, 10, 12:
         begin
-          if Reg = 10 then FHIntCounter := Data;
           UpdateDimensions;
         end;
     end;
@@ -398,13 +419,26 @@ begin
   end;
 end;
 
+function TMegadriveVDP.WindowWidthCells: Integer;
+begin
+  if FWidth = 320 then Result := 64
+  else Result := 32;
+end;
+
+function TMegadriveVDP.SpriteTableAddress: Cardinal;
+begin
+  if FWidth = 320 then Result := (FRegs[5] and $7E) shl 9
+  else Result := (FRegs[5] and $7F) shl 9;
+end;
+
 function TMegadriveVDP.PlaneAddress(Plane: Integer): Cardinal;
 begin
   case Plane of
     0: Result := (FRegs[2] and $78) shl 10;
     1: Result := (FRegs[4] and $0F) shl 13;
   else
-    Result := (FRegs[3] and $7E) shl 10;
+    if FWidth = 320 then Result := (FRegs[3] and $3C) shl 10
+    else Result := (FRegs[3] and $3E) shl 10;
   end;
 end;
 
@@ -412,7 +446,7 @@ function TMegadriveVDP.HScroll(Plane, Y, X: Integer): Integer;
 var
   Address, Mode, Index: Cardinal;
 begin
-  Address := (Cardinal(FRegs[13] and $7F) shl 10) + Cardinal(Plane * 2);
+  Address := (Cardinal(FRegs[13] and $3F) shl 10) + Cardinal(Plane * 2);
   Mode := FRegs[11] and 3;
   Index := 0;
   case Mode of
@@ -436,33 +470,14 @@ end;
 
 function TMegadriveVDP.WindowActive(X, Y: Integer): Boolean;
 var
-  HBoundary, VBoundary, Left, Right, Top, Bottom: Integer;
+  HBoundary, VBoundary: Integer;
 begin
+  { The window covers a pixel if either register selects it: columns left or
+    right of one boundary, or rows above or below the other. }
   HBoundary := (FRegs[17] and $1F) * 16;
   VBoundary := (FRegs[18] and $1F) * 8;
-  if (FRegs[17] and $80) <> 0 then
-  begin
-    Left := FWidth - HBoundary;
-    Right := FWidth;
-  end
-  else
-  begin
-    Left := 0;
-    Right := HBoundary;
-  end;
-  if (FRegs[18] and $80) <> 0 then
-  begin
-    Top := FHeight - VBoundary;
-    Bottom := FHeight;
-  end
-  else
-  begin
-    Top := 0;
-    Bottom := VBoundary;
-  end;
-  Result := (X >= Left) and (X < Right) and (Y >= Top) and (Y < Bottom) and
-    ((HBoundary <> 0) or ((FRegs[17] and $80) <> 0)) and
-    ((VBoundary <> 0) or ((FRegs[18] and $80) <> 0));
+  Result := ((X >= HBoundary) = ((FRegs[17] and $80) <> 0)) or
+    ((Y >= VBoundary) = ((FRegs[18] and $80) <> 0));
 end;
 
 function TMegadriveVDP.TileMetadata(Pattern, X, Y: Integer): Byte;
@@ -505,8 +520,8 @@ begin
   for X := 0 to FWidth - 1 do
   begin
     if (Plane = 0) and WindowActive(X, Y) then Continue;
-    PlaneX := (X + HScroll(Plane, Y, X)) mod WidthPixels;
-    PlaneY := (Y + VScroll(Plane, PlaneX)) mod HeightPixels;
+    PlaneX := (X + 1024 - HScroll(Plane, Y, X)) mod WidthPixels;
+    PlaneY := (Y + VScroll(Plane, X)) mod HeightPixels;
     TileX := PlaneX div 8;
     TileY := PlaneY div 8;
     NameAddress := (PlaneAddress(Plane) + (TileY * PlaneWidthCells + TileX) * 2) and $FFFF;
@@ -526,7 +541,7 @@ begin
   for X := 0 to FWidth - 1 do
   begin
     if not WindowActive(X, Y) then Continue;
-    NameAddress := (PlaneAddress(2) + ((Y div 8) * PlaneWidthCells + (X div 8)) * 2) and $FFFF;
+    NameAddress := (PlaneAddress(2) + ((Y div 8) * WindowWidthCells + (X div 8)) * 2) and $FFFF;
     Pattern := (Word(VRAM[NameAddress]) shl 8) or VRAM[(NameAddress + 1) and $FFFF];
     Metadata := TileMetadata(Pattern, X, Y);
     if Metadata = 0 then Continue;
@@ -537,7 +552,9 @@ end;
 
 procedure TMegadriveVDP.CollectSprites(Y: Integer);
 var
-  Index, Visited, Visible, MaxCount, Quota, Address, SY, W, H, Next: Integer;
+  Index, Visited, Visible, MaxCount, Quota, Address, SX, SY, W, H, Next,
+    TableSize: Integer;
+  SeenUnmasked: Boolean;
 begin
   FSpriteCount := 0;
   Index := 0;
@@ -546,17 +563,29 @@ begin
   Next := 0;
   Quota := FWidth;
   MaxCount := 16;
-  if FWidth = 320 then MaxCount := 20;
-  while (Visited < 80) and (Visible < MaxCount) and (Quota > 0) do
+  TableSize := 64;
+  SeenUnmasked := False;
+  if FWidth = 320 then
   begin
-    Address := ((FRegs[5] and $7F) shl 9) + Index * 8;
-    SY := (VRAM[Address and $FFFF] or ((VRAM[(Address + 1) and $FFFF] and 3) shl 8)) - 128;
+    MaxCount := 20;
+    TableSize := 80;
+  end;
+  while (Visited < TableSize) and (Visible < MaxCount) and (Quota > 0) do
+  begin
+    Address := SpriteTableAddress + Index * 8;
+    SY := (VRAM[(Address + 1) and $FFFF] or ((VRAM[Address and $FFFF] and 3) shl 8)) - 128;
     H := (VRAM[(Address + 2) and $FFFF] and 3) + 1;
     W := ((VRAM[(Address + 2) and $FFFF] shr 2) and 3) + 1;
     Next := VRAM[(Address + 3) and $FFFF];
     Inc(Visited);
     if (Y >= SY) and (Y < SY + H * 8) then
     begin
+      { A sprite at raw X 0 hides the ones behind it on this line, once
+        an earlier sprite has had a non-zero X. }
+      SX := ((Word(VRAM[(Address + 6) and $FFFF]) shl 8) or
+        VRAM[(Address + 7) and $FFFF]) and $1FF;
+      if SX <> 0 then SeenUnmasked := True
+      else if SeenUnmasked then Exit;
       FSpriteIndices[FSpriteCount] := Index;
       Inc(FSpriteCount);
       Inc(Visible);
@@ -567,8 +596,9 @@ begin
         Quota := 0;
       end;
     end;
-    if Next = 0 then Break;
-    Index := Next and $7F;
+    Next := Next and $7F;
+    if (Next = 0) or (Next >= TableSize) then Break;
+    Index := Next;
   end;
   if (Next <> 0) and ((Visible >= MaxCount) or (Quota <= 0)) then
     FStatus := FStatus or VDP_STATUS_OVERFLOW;
@@ -585,10 +615,10 @@ begin
   for I := FSpriteCount - 1 downto 0 do
   begin
     Index := FSpriteIndices[I];
-    Address := ((FRegs[5] and $7F) shl 9) + Index * 8;
-    SY := (VRAM[Address and $FFFF] or ((VRAM[(Address + 1) and $FFFF] and 3) shl 8)) - 128;
-    SX := ((Word(VRAM[(Address + 6) and $FFFF]) shl 8) or
-      VRAM[(Address + 7) and $FFFF]) - 128;
+    Address := SpriteTableAddress + Index * 8;
+    SY := (VRAM[(Address + 1) and $FFFF] or ((VRAM[Address and $FFFF] and 3) shl 8)) - 128;
+    SX := (((Word(VRAM[(Address + 6) and $FFFF]) shl 8) or
+      VRAM[(Address + 7) and $FFFF]) and $1FF) - 128;
     H := (VRAM[(Address + 2) and $FFFF] and 3) + 1;
     W := ((VRAM[(Address + 2) and $FFFF] shr 2) and 3) + 1;
     Pattern := (Word(VRAM[(Address + 4) and $FFFF]) shl 8) or
@@ -620,8 +650,18 @@ begin
       if FSpriteOccupied[PX] then FStatus := FStatus or VDP_STATUS_COLLISION;
       FSpriteOccupied[PX] := True;
       Metadata := Colour or (Palette shl 4) or (Priority shl 6);
-      if Priority <> 0 then FSpriteHigh[PX] := Metadata
-      else FSpriteLow[PX] := Metadata;
+      { Sprites are drawn back to front. The front sprite owns the pixel
+        whatever its priority; priority only ranks it against the planes. }
+      if Priority <> 0 then
+      begin
+        FSpriteHigh[PX] := Metadata;
+        FSpriteLow[PX] := 0;
+      end
+      else
+      begin
+        FSpriteLow[PX] := Metadata;
+        FSpriteHigh[PX] := 0;
+      end;
     end;
   end;
 end;
@@ -675,12 +715,21 @@ end;
 procedure TMegadriveVDP.FinishLine;
 begin
   if not FRendered then RenderLine(FLine);
+  { The horizontal interrupt comes at the end of each displayed line, so its
+    handler runs in the blanking before the next one. }
+  if FLine < FHeight then
+  begin
+    if FHIntCounter <= 0 then
+    begin
+      FHIntPending := True;
+      FHIntCounter := FRegs[10];
+    end
+    else Dec(FHIntCounter);
+  end
+  else FHIntCounter := FRegs[10];
   Inc(FLine);
   FLineCycle := 0;
-  FHBlankSent := False;
-  FHIntSent := False;
   FRendered := False;
-  FStatus := FStatus and not VDP_STATUS_HBLANK;
   if (FLine = FHeight) and not FVBlankSent then
   begin
     FVBlankSent := True;
@@ -693,7 +742,6 @@ begin
     FVBlankSent := False;
     FFrameReady := True;
     FStatus := FStatus and not VDP_STATUS_VBLANK;
-    FHIntCounter := FRegs[10];
   end;
 end;
 
@@ -706,31 +754,13 @@ begin
   while Cycles > 0 do
   begin
     Next := VDP_LINE_CYCLES - FLineCycle;
-    if (FLine < FHeight) and not FHBlankSent and (FLineCycle < 860) then
-      if 860 - FLineCycle < Next then Next := 860 - FLineCycle;
-    if (FLine < FHeight) and not FHIntSent and (FLineCycle < 1710) then
-      if 1710 - FLineCycle < Next then Next := 1710 - FLineCycle;
+    if FLineCycle < VDP_RENDER_CYCLE then Next := VDP_RENDER_CYCLE - FLineCycle;
     Step := Cycles;
     if Step > Next then Step := Next;
     Inc(FLineCycle, Step);
     Inc(MasterTime, Step);
     Dec(Cycles, Step);
-    if (FLineCycle = 860) and (FLine < FHeight) and not FHBlankSent then
-    begin
-      FHBlankSent := True;
-      FStatus := FStatus or VDP_STATUS_HBLANK;
-    end;
-    if (FLineCycle = 1710) and (FLine < FHeight) and not FHIntSent then
-    begin
-      FHIntSent := True;
-      RenderLine(FLine);
-      if FHIntCounter <= 0 then
-      begin
-        FHIntPending := True;
-        FHIntCounter := FRegs[10];
-      end
-      else Dec(FHIntCounter);
-    end;
+    if (FLineCycle = VDP_RENDER_CYCLE) and (FLine < FHeight) then RenderLine(FLine);
     if FLineCycle >= VDP_LINE_CYCLES then FinishLine;
   end;
 end;
@@ -769,8 +799,6 @@ begin
   S.I(FHIntCounter);
   S.Bool(FVIntPending);
   S.Bool(FHIntPending);
-  S.Bool(FHBlankSent);
-  S.Bool(FHIntSent);
   S.Bool(FRendered);
   S.Bool(FVBlankSent);
   S.Bool(FFrameReady);

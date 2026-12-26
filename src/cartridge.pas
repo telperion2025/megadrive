@@ -31,8 +31,9 @@ type
     FValidHeader: Boolean;
     FSRAM: TBytes;
     FSRAMStart, FSRAMEnd, FSRAMStride: Cardinal;
-    FSRAMDirty: Boolean;
+    FSRAMDirty, FSRAMEnabled, FSRAMReadOnly: Boolean;
     function HeaderText(Offset, Count: Integer): string;
+    procedure DetectRegion;
     procedure DetectSRAM;
     procedure Normalize(const Source: TBytes; const Extension: string);
   public
@@ -43,6 +44,9 @@ type
     function SRAMIndex(Address: Cardinal; out Index: Cardinal): Boolean;
     function ReadSRAM(Address: Cardinal): Byte;
     procedure WriteSRAM(Address: Cardinal; Value: Byte);
+    { $A130F1: bit 0 maps SRAM over the ROM, bit 1 write-protects it. }
+    procedure ResetSRAMControl;
+    procedure WriteSRAMControl(Value: Byte);
     procedure LoadBattery(const Data: TBytes);
     function BatteryData: TBytes;
     procedure SaveBattery(const FileName: string);
@@ -100,10 +104,10 @@ begin
   begin
     FTitle := HeaderText(FHeaderOffset + $50, 48);
     if FTitle = '' then FTitle := HeaderText(FHeaderOffset + $20, 48);
-    if Pos('E', UpperCase(HeaderText(FHeaderOffset + $F0, 16))) > 0 then FRegion := Europe
-    else if Pos('J', UpperCase(HeaderText(FHeaderOffset + $F0, 16))) > 0 then FRegion := Japan;
+    DetectRegion;
     DetectSRAM;
   end;
+  ResetSRAMControl;
 end;
 
 procedure TMDCartridge.Normalize(const Source: TBytes; const Extension: string);
@@ -161,6 +165,25 @@ begin
   Result := Trim(Result);
 end;
 
+procedure TMDCartridge.DetectRegion;
+var
+  Text: string;
+  Mask: Integer;
+begin
+  { Prefer NTSC for multi-region cartridges. Older headers list J, U and E;
+    newer ones hold one hexadecimal mask digit (Japan 1, USA 4, Europe 8). }
+  Text := UpperCase(HeaderText(FHeaderOffset + $F0, 16));
+  FRegion := USA;
+  if Pos('U', Text) > 0 then Exit;
+  if Pos('J', Text) > 0 then FRegion := Japan
+  else if Pos('E', Text) > 0 then FRegion := Europe
+  else if (Length(Text) = 1) and TryStrToInt('$' + Text, Mask) and (Mask and 4 = 0) then
+  begin
+    if Mask and 1 <> 0 then FRegion := Japan
+    else if Mask and 8 <> 0 then FRegion := Europe;
+  end;
+end;
+
 procedure TMDCartridge.DetectSRAM;
 var
   StartAddress, EndAddress: Cardinal;
@@ -191,7 +214,7 @@ end;
 
 function TMDCartridge.SRAMIndex(Address: Cardinal; out Index: Cardinal): Boolean;
 begin
-  Result := (Length(FSRAM) <> 0) and (Address >= FSRAMStart) and (Address <= FSRAMEnd) and
+  Result := FSRAMEnabled and (Length(FSRAM) <> 0) and (Address >= FSRAMStart) and (Address <= FSRAMEnd) and
     (((Address - FSRAMStart) mod FSRAMStride) = 0);
   if Result then Index := (Address - FSRAMStart) div FSRAMStride
   else Index := 0;
@@ -209,11 +232,24 @@ procedure TMDCartridge.WriteSRAM(Address: Cardinal; Value: Byte);
 var
   Index: Cardinal;
 begin
-  if SRAMIndex(Address, Index) and (FSRAM[Index] <> Value) then
+  if not FSRAMReadOnly and SRAMIndex(Address, Index) and (FSRAM[Index] <> Value) then
   begin
     FSRAM[Index] := Value;
     FSRAMDirty := True;
   end;
+end;
+
+procedure TMDCartridge.ResetSRAMControl;
+begin
+  { Without a ROM under it, SRAM is always visible. }
+  FSRAMEnabled := (Length(FSRAM) <> 0) and (Cardinal(Length(FData)) <= FSRAMStart);
+  FSRAMReadOnly := False;
+end;
+
+procedure TMDCartridge.WriteSRAMControl(Value: Byte);
+begin
+  FSRAMEnabled := (Value and 1) <> 0;
+  FSRAMReadOnly := (Value and 2) <> 0;
 end;
 
 procedure TMDCartridge.LoadBattery(const Data: TBytes);
@@ -260,6 +296,8 @@ begin
   S.L(FSRAMEnd);
   S.L(FSRAMStride);
   S.Bool(FSRAMDirty);
+  S.Bool(FSRAMEnabled);
+  S.Bool(FSRAMReadOnly);
   S.Bytes(FSRAM);
   if not S.Saving then
     if (Length(FSRAM) <> 0) and

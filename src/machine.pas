@@ -143,6 +143,7 @@ end;
 procedure TMegadriveMachine.Reset;
 begin
   FMapper.Reset;
+  FCartridge.ResetSRAMControl;
   FillChar(FRAM, SizeOf(FRAM), 0);
   FillChar(FZRAM, SizeOf(FZRAM), 0);
   FVDP.Reset(FLines = 313);
@@ -215,10 +216,8 @@ begin
       FZBank := ((FZBank shr 1) or (Cardinal(Value and 1) shl 23)) and $FF8000;
     $7F00..$7F1F:
       begin
-        case Address and $1E of
-          0, 2: FVDP.WriteData(Value * $101);
-          4, 6: FVDP.WriteControl(Value * $101);
-        end;
+        { Same decoding as the 68000 side, including the PSG at $7F11. }
+        WriteBusByte($C00000 or (Address and $1F), Value);
       end;
     $8000..$FFFF:
       begin
@@ -361,24 +360,39 @@ begin
   end;
   if Address = $A11100 then
   begin
-    if LowByte then V := Value and $FF else V := Value shr 8;
-    FBusRequested := (V and 1) = 0;
+    { Bit 8 of the word, so bit 0 of the even byte: 1 requests the Z80 bus. }
+    if HighByte then FBusRequested := (Value and $0100) <> 0;
     Exit;
   end;
   if Address = $A11200 then
   begin
-    if LowByte then V := Value and $FF else V := Value shr 8;
-    FZReset := (V and 1) = 0;
-    if FZReset then Z80Reset(FZ80);
+    { 0 asserts reset, which also resets the YM2612; $0100 releases it. }
+    if HighByte then
+    begin
+      FZReset := (Value and $0100) = 0;
+      if FZReset then
+      begin
+        Z80Reset(FZ80);
+        FAudio.ResetFM;
+      end;
+    end;
+    Exit;
+  end;
+  if (Address = $A130F0) and LowByte then
+  begin
+    FCartridge.WriteSRAMControl(Value and $FF);
     Exit;
   end;
   if (Address and $E700E0) = $C00000 then
   begin
-    if ((Address and $1F) = $10) and LowByte then
+    if (Address and $18) = $10 then
     begin
-      FAudio.WritePSG(Value and $FF);
+      if LowByte then FAudio.WritePSG(Value and $FF);
       Exit;
     end;
+    { The VDP sees a byte write on both halves of its bus. }
+    if not LowByte then Value := (Value and $FF00) or (Value shr 8)
+    else if not HighByte then Value := (Value and $FF) * $101;
     case Address and $1E of
       0, 2: FVDP.WriteData(Value);
       4, 6: FVDP.WriteControl(Value);

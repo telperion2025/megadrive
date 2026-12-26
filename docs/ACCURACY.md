@@ -42,7 +42,9 @@ are not mistaken for hardware proof.
 - FIFO behavior, port access slots, DMA bandwidth, and CPU stalls are not
   cycle-exact. Memory and copy DMA complete immediately; fill DMA starts on the
   following data write. Direct DMA transfers do not steal timed 68000 bus events.
-- Rendering is scanline-based, with events at cycles 860 and 1710. Mid-frame
+- Rendering is scanline-based: each line starts with 860 cycles of horizontal
+  blanking and is drawn whole at cycle 1710. The status register always reports
+  an empty FIFO, because writes complete at once. Mid-frame
   register/CRAM changes do not have hardware-exact dot timing, although CPU
   accesses now occur at their event-start timestamps.
 - Interlace currently duplicates lines instead of reproducing interlace field
@@ -81,7 +83,7 @@ are not mistaken for hardware proof.
 
 ## Save states
 
-Version 2 states restore the prefetch queue, CPU timeline, machine CPU-clock
+Version 3 states restore the prefetch queue, CPU timeline, machine CPU-clock
 base, functional device state, and deterministic synthetic execution. They use
 native records for some devices and are restricted to the same emulator version
 and compatible host data layout. They are not intended as a stable

@@ -30,6 +30,7 @@ type
     SampleFrames: Integer;
     constructor Create;
     procedure Reset(MasterClock: Integer);
+    procedure ResetFM;
     procedure ClearSamples;
     procedure Advance(Target: Int64);
     procedure WriteYM(Address: Cardinal; Value: Byte);
@@ -79,6 +80,11 @@ begin
   FAreaLeft := 0;
   FAreaRight := 0;
   SampleFrames := 0;
+end;
+
+procedure TMegadriveAudio.ResetFM;
+begin
+  FMInitialise(FM);
 end;
 
 procedure TMegadriveAudio.ClearSamples;

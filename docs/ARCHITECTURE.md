@@ -28,8 +28,9 @@ are therefore integer master-clock intervals rather than wall-clock timers.
 | `400000-9FFFFF` | Special mapper windows where applicable; otherwise open bus |
 | `A00000-A0FFFF` | Z80 RAM, YM2612, bank register, and VDP access when bus granted |
 | `A10000-A1001E` | Version register and controller I/O |
-| `A11100` | Z80 bus request |
-| `A11200` | Z80 reset |
+| `A11100` | Z80 bus request (`$0100` requests, `$0000` releases) |
+| `A11200` | Z80 and YM2612 reset (`$0000` asserts, `$0100` releases) |
+| `A130F1` | Cartridge SRAM control: bit 0 maps it over ROM, bit 1 protects it |
 | `C00000-C0001F` | VDP data/control/HV ports and PSG, with hardware mirroring |
 | `E00000-FFFFFF` | 64 KiB work RAM, mirrored |
 
@@ -67,7 +68,9 @@ select the address and access code; data reads use a prefetch buffer. Register
 - Bit 7 set and bit 6 clear: fill DMA, counted in bytes
 - Bits 7 and 6 set: VRAM copy DMA, counted in bytes
 
-Scanline events currently occur at master cycles 860 and 1710. The renderer
+Horizontal blanking covers master cycles 0-859 of each line, the line is drawn
+at cycle 1710, and the horizontal interrupt counter runs at the end of each
+displayed line. The renderer
 resolves plane A/B, window, and sprite metadata into a 32-bit ARGB frame buffer.
 H32/H40 and 224/240-line modes are supported. Vertical and horizontal interrupt
 pending state is held until acknowledged by the machine.
@@ -90,7 +93,7 @@ whether reads come from the pad or the programmed I/O value.
 
 `TStateIO` provides tagged, versioned streams. Each device serializes its own
 state in both directions. The machine header contains `MDSTATE`, a version, ROM
-size, and an FNV-1a 64-bit ROM fingerprint. Version 2 sections cover the
+size, and an FNV-1a 64-bit ROM fingerprint. Version 3 sections cover the
 machine's CPU clock base, CPU prefetch queue and timeline counters, cartridge,
 mapper, VDP, audio, and input. Callbacks and object pointers are not serialized;
 they remain attached to the running machine.
