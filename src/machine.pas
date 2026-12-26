@@ -43,6 +43,7 @@ type
     procedure UpdateIRQ;
     procedure CheckZ80Interrupt;
     procedure SyncMachine(S: TStateIO);
+    procedure SyncStream(Stream: TStream; Saving: Boolean);
   public
     constructor Create(ROM: TMDCartridge);
     destructor Destroy; override;
@@ -126,6 +127,7 @@ begin
   FZ80Callbacks.PortWriteCallback := @Z80WriteCallback;
   FCPU.Hook := @CPUHook;
   FCPU.CycleHook := @CPUCycle;
+  FCPU.TASWriteDisabled := True;
   Reset;
 end;
 
@@ -395,7 +397,12 @@ begin
     else if not HighByte then Value := (Value and $FF) * $101;
     case Address and $1E of
       0, 2: FVDP.WriteData(Value);
-      4, 6: FVDP.WriteControl(Value);
+      4, 6:
+        begin
+          FVDP.WriteControl(Value);
+          { Memory DMA holds the 68000 off the bus. }
+          Inc(FCPUBaseTime, FVDP.TakeStall);
+        end;
     end;
   end;
 end;
@@ -467,16 +474,18 @@ begin
 end;
 
 procedure TMegadriveMachine.AdvanceMachine(Target: Int64);
-var
-  Delta: Int64;
+const
+  { Short enough that a long DMA stall cannot step over a line. }
+  MaxStep = 1000;
 begin
-  if Target <= FVDP.MasterTime then Exit;
-  Delta := Target - FVDP.MasterTime;
-  FVDP.Advance(Delta);
-  SyncZ80(FVDP.MasterTime);
-  FAudio.Advance(FVDP.MasterTime);
-  FInput.Advance(FVDP.MasterTime, FMasterClock);
-  CheckZ80Interrupt;
+  while FVDP.MasterTime < Target do
+  begin
+    FVDP.Advance(Min(Target - FVDP.MasterTime, MaxStep));
+    SyncZ80(FVDP.MasterTime);
+    FAudio.Advance(FVDP.MasterTime);
+    FInput.Advance(FVDP.MasterTime, FMasterClock);
+    CheckZ80Interrupt;
+  end;
 end;
 
 procedure TMegadriveMachine.CPUCycle(Cpu: TM68000; const Event: TM68kCycleEvent);
@@ -623,10 +632,21 @@ begin
   FInput.SyncState(S);
 end;
 
+procedure TMegadriveMachine.SyncStream(Stream: TStream; Saving: Boolean);
+var
+  S: TStateIO;
+begin
+  S := TStateIO.Create(Stream, Saving);
+  try
+    SyncMachine(S);
+  finally
+    S.Free;
+  end;
+end;
+
 procedure TMegadriveMachine.SaveState(const FileName: string);
 var
   Stream: TFileStream;
-  S: TStateIO;
   Version: LongWord;
   ROMSize, Fingerprint: QWord;
 begin
@@ -638,12 +658,7 @@ begin
     Stream.WriteBuffer(Version, SizeOf(Version));
     Stream.WriteBuffer(ROMSize, SizeOf(ROMSize));
     Stream.WriteBuffer(Fingerprint, SizeOf(Fingerprint));
-    S := TStateIO.Create(Stream, True);
-    try
-      SyncMachine(S);
-    finally
-      S.Free;
-    end;
+    SyncStream(Stream, True);
   finally
     Stream.Free;
   end;
@@ -652,7 +667,7 @@ end;
 procedure TMegadriveMachine.LoadState(const FileName: string);
 var
   Stream: TFileStream;
-  S: TStateIO;
+  Backup: TMemoryStream;
   Magic: string;
   Version: LongWord;
   ROMSize, Fingerprint, ExpectedSize, ExpectedFingerprint: QWord;
@@ -670,14 +685,22 @@ begin
       raise EStateError.CreateFmt('Unsupported save-state version %d', [Version]);
     if (ROMSize <> ExpectedSize) or (Fingerprint <> ExpectedFingerprint) then
       raise EStateError.Create('Save state belongs to a different ROM');
-    S := TStateIO.Create(Stream, False);
+    { A damaged file must not leave the machine half loaded. }
+    Backup := TMemoryStream.Create;
     try
-      SyncMachine(S);
+      SyncStream(Backup, True);
+      try
+        SyncStream(Stream, False);
+        if Stream.Position <> Stream.Size then
+          raise EStateError.Create('Unexpected trailing data in save state');
+      except
+        Backup.Position := 0;
+        SyncStream(Backup, False);
+        raise;
+      end;
     finally
-      S.Free;
+      Backup.Free;
     end;
-    if Stream.Position <> Stream.Size then
-      raise EStateError.Create('Unexpected trailing data in save state');
   finally
     Stream.Free;
   end;

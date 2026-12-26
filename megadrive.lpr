@@ -165,14 +165,18 @@ begin
           case Action of
             faQuit: Quit := True;
             faSaveState:
-            begin
+            try
               Machine.SaveState(O.StateFile);
               WriteLn('Saved state to ', O.StateFile);
+            except
+              on E: Exception do WriteLn(StdErr, 'cannot save state: ', E.Message);
             end;
             faLoadState:
-            begin
+            try
               Machine.LoadState(O.StateFile);
               WriteLn('Loaded state from ', O.StateFile);
+            except
+              on E: Exception do WriteLn(StdErr, 'cannot load state: ', E.Message);
             end;
             faReset: Machine.Reset;
           end;
@@ -185,10 +189,11 @@ begin
     finally
       Frontend.Free;
       Recorder.Free;
+      { Also reached when the frontend fails, so progress is not lost. }
+      if O.UseSRAM then Machine.SaveBattery(O.SRAMFile);
     end;
     if O.PPMFile <> '' then Machine.SavePPM(O.PPMFile);
     if O.SaveStateFile <> '' then Machine.SaveState(O.SaveStateFile);
-    if O.UseSRAM then Machine.SaveBattery(O.SRAMFile);
     WriteLn(Format('frames=%u pc=%s video=%dx%d fps=%.2f',
       [Frame, HexStr(Machine.CPU.PC, 8), Machine.VDP.Width, Machine.VDP.Height,
       Machine.FramesPerSecond]));

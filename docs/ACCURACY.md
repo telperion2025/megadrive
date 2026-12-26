@@ -39,9 +39,10 @@ are not mistaken for hardware proof.
 
 ## VDP
 
-- FIFO behavior, port access slots, DMA bandwidth, and CPU stalls are not
-  cycle-exact. Memory and copy DMA complete immediately; fill DMA starts on the
-  following data write. Direct DMA transfers do not steal timed 68000 bus events.
+- FIFO behavior and port access slots are not modeled. Every DMA moves its data
+  at once; fill DMA starts on the following data write. Memory DMA then holds the
+  68000 for a time based on average access slots per line. Fill and copy DMA take
+  no time, and the DMA busy flag is never seen set.
 - Rendering is scanline-based: each line starts with 860 cycles of horizontal
   blanking and is drawn whole at cycle 1710. The status register always reports
   an empty FIFO, because writes complete at once. Mid-frame
@@ -50,8 +51,8 @@ are not mistaken for hardware proof.
 - Interlace currently duplicates lines instead of reproducing interlace field
   behavior and exact vertical timing.
 - H/V counter readback is approximated from the current line and line cycle.
-- Plane/window/sprite priority, sprite collision, and sprite overflow are
-  simplified. Shadow/highlight mode is not implemented.
+- Sprite collision and overflow are simplified. Shadow/highlight mode is
+  implemented, with approximate output levels.
 - Horizontal/vertical scrolling and window edge cases need comparison with
   hardware tests, especially H40, interlace, and invalid register modes.
 

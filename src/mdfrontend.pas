@@ -20,6 +20,7 @@ type
     FInitialized, FNoAudio, FFullscreen: Boolean;
     FScale, FTextureWidth, FTextureHeight: Integer;
     FButtons: array[1..2] of TMDButtons;
+    FNextFrame: Double;
     procedure Release;
     procedure ApplyInput;
     procedure HandleKey(Scancode: LongInt; IsDown: Boolean; var Action: TMDFrontendAction);
@@ -229,12 +230,23 @@ end;
 
 procedure TMDFrontend.QueueAudio;
 var
-  Bytes: LongWord;
+  Bytes, Queued: LongWord;
+  Silence: array of SmallInt;
 begin
   if (FAudioDevice = 0) or (FMachine.Audio.SampleFrames = 0) then Exit;
-  if Assigned(SDL_GetQueuedAudioSize) and Assigned(SDL_ClearQueuedAudio) then
-    if SDL_GetQueuedAudioSize(FAudioDevice) > MD_SAMPLE_RATE * 16 then
-      SDL_ClearQueuedAudio(FAudioDevice);
+  if Assigned(SDL_GetQueuedAudioSize) then
+  begin
+    Queued := SDL_GetQueuedAudioSize(FAudioDevice);
+    { Skip a frame rather than let the sound fall behind the picture. }
+    if Queued > MD_SAMPLE_RATE * 4 div 5 then Exit;
+    if Queued = 0 then
+    begin
+      { Start, or restart after a gap, with 40 ms in hand. }
+      Silence := nil;
+      SetLength(Silence, MD_SAMPLE_RATE div 25 * 2);
+      SDL_QueueAudio(FAudioDevice, @Silence[0], Length(Silence) * SizeOf(SmallInt));
+    end;
+  end;
   Bytes := FMachine.Audio.SampleFrames * 4;
   if SDL_QueueAudio(FAudioDevice, @FMachine.Audio.Samples[0], Bytes) <> 0 then
     raise Exception.Create('SDL_QueueAudio: ' + SDLError);
@@ -242,12 +254,11 @@ end;
 
 procedure TMDFrontend.RunFrame;
 var
-  Start, Elapsed, Target: LongWord;
+  Now: LongWord;
   OutputW, OutputH, DestW, DestH: LongInt;
   ScaleFactor: Double;
   Dest: TSDL_Rect;
 begin
-  Start := SDL_GetTicks();
   FMachine.RunFrame;
   QueueAudio;
   EnsureTexture;
@@ -267,9 +278,12 @@ begin
   if SDL_RenderCopy(FRenderer, FTexture, nil, @Dest) <> 0 then
     raise Exception.Create('SDL_RenderCopy: ' + SDLError);
   SDL_RenderPresent(FRenderer);
-  Target := Round(1000 / FMachine.FramesPerSecond);
-  Elapsed := SDL_GetTicks() - Start;
-  if Elapsed < Target then SDL_Delay(Target - Elapsed);
+  { Keep a fractional schedule: rounding each frame to whole milliseconds
+    would run NTSC about 2% slow. }
+  Now := SDL_GetTicks();
+  FNextFrame := FNextFrame + 1000 / FMachine.FramesPerSecond;
+  if Abs(FNextFrame - Now) > 100 then FNextFrame := Now;
+  if FNextFrame > Now then SDL_Delay(Trunc(FNextFrame - Now));
 end;
 
 end.

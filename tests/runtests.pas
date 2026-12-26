@@ -701,6 +701,127 @@ begin
   M.Free;
 end;
 
+procedure TestShadowHighlight;
+var
+  V: TMegadriveVDP;
+begin
+  V := NewScreen;
+  SetRegister(V, 12, $89);
+  SetAddress(V, $3E * 2, 3);
+  PutWord(V, $C000, 1);            { low-priority plane: shadowed }
+  PutWord(V, $C002, $8001);        { high-priority plane: normal }
+  PutWord(V, $C004, $8001);
+  PutWord(V, $C006, 1);
+  FillChar(V.VRAM[$60], 32, $EE);  { tile 3: highlight operator in palette 3 }
+  PutSprite(V, 0, 16, 0, 1, $E003);
+  PutSprite(V, 1, 24, 0, 2, 2);
+  PutSprite(V, 2, 32, 0, 0, $8002);
+  V.Advance(VDP_LINE_CYCLES);
+  Check(V.Pixels[0] = $FF770000, 'shadowed plane');
+  Check(V.Pixels[8] = $FFEE0000, 'high-priority plane is normal');
+  Check(V.Pixels[16] = $FFF78080, 'highlight operator');
+  Check(V.Pixels[24] = $FF007700, 'low-priority sprite is shadowed');
+  Check(V.Pixels[32] = $FF00EE00, 'high-priority sprite is normal');
+  V.Free;
+end;
+
+procedure TestDMAStall;
+var
+  Data: TBytes;
+  M: TMegadriveMachine;
+  Before: Int64;
+begin
+  BuildBootROM(Data);
+  M := TMegadriveMachine.Create(TMDCartridge.Create(Data, '.bin'));
+  M.Write16($C00004, $8114, False);
+  M.Write16($C00004, $8F02, False);
+  M.Write16($C00004, $9400, False);
+  M.Write16($C00004, $93A7, False);   { 167 words, display off: two H32 lines }
+  M.Write16($C00004, $9500, False);
+  M.Write16($C00004, $9600, False);
+  M.Write16($C00004, $9700, False);
+  M.Write16($C00004, $4000, False);
+  Before := M.VDP.MasterTime;
+  M.Write16($C00004, $0080, False);
+  M.RunInstruction;
+  Check((M.VDP.MasterTime - Before >= 2 * VDP_LINE_CYCLES - 100) and
+    (M.VDP.MasterTime - Before <= 2 * VDP_LINE_CYCLES + 300), 'DMA stalls the 68000');
+  M.Free;
+end;
+
+procedure TestDamagedState;
+var
+  Data: TBytes;
+  M: TMegadriveMachine;
+  StateFile: string;
+  F: TFileStream;
+  Raised: Boolean;
+begin
+  StateFile := GetTempFileName('', 'mdstate');
+  BuildBootROM(Data);
+  M := TMegadriveMachine.Create(TMDCartridge.Create(Data, '.bin'));
+  try
+    M.SaveState(StateFile);
+    F := TFileStream.Create(StateFile, fmOpenReadWrite);
+    F.Size := F.Size - 1000;
+    F.Free;
+    M.RunFrame;
+    M.RunFrame;
+    M.Write16($FF0000, $5A5A, False);
+    Raised := False;
+    try
+      M.LoadState(StateFile);
+    except
+      on Exception do Raised := True;
+    end;
+    Check(Raised, 'damaged save state is refused');
+    Check((M.FrameNumber = 2) and (M.Read16($FF0000, False) = $5A5A),
+      'damaged save state leaves the machine alone');
+  finally
+    M.Free;
+    DeleteFile(StateFile);
+  end;
+end;
+
+{ A V-blank handler counts frames while the main loop sleeps in STOP, then a
+  TAS on work RAM must read without writing back. }
+procedure TestInterruptProgram;
+const
+  Main: array[0..19] of Word = (
+    $33FC, $8164, $00C0, $0004,        { move.w #$8164,$C00004: display, V-int }
+    $4E72, $2000,                      { stop #$2000 }
+    $0C79, $0005, $00FF, $0000,        { cmpi.w #5,$FF0000 }
+    $66F2,                             { bne stop }
+    $4AF9, $00FF, $0002,               { tas $FF0002 }
+    $33FC, $1234, $00FF, $0004,        { move.w #$1234,$FF0004 }
+    $60FE, $4E71);
+  Handler: array[0..3] of Word = ($5279, $00FF, $0000, $4E73);
+var
+  Data: TBytes;
+  M: TMegadriveMachine;
+  I: Integer;
+begin
+  BuildBootROM(Data);
+  for I := 0 to High(Main) do
+  begin
+    Data[$200 + I * 2] := Main[I] shr 8;
+    Data[$201 + I * 2] := Main[I] and $FF;
+  end;
+  for I := 0 to High(Handler) do
+  begin
+    Data[$400 + I * 2] := Handler[I] shr 8;
+    Data[$401 + I * 2] := Handler[I] and $FF;
+  end;
+  Data[$78] := 0; Data[$79] := 0; Data[$7A] := 4; Data[$7B] := 0;
+  M := TMegadriveMachine.Create(TMDCartridge.Create(Data, '.bin'));
+  for I := 1 to 4 do M.RunFrame;
+  Check(M.Read16($FF0000, False) = 4, 'one V-interrupt a frame');
+  for I := 1 to 3 do M.RunFrame;
+  Check(M.Read16($FF0004, False) = $1234, 'STOP wakes on V-interrupt');
+  Check(M.Read16($FF0002, False) = 0, 'TAS does not write back');
+  M.Free;
+end;
+
 procedure TestSaveState;
 var
   Data: TBytes;
@@ -776,6 +897,10 @@ begin
   Run('SRAM banking/region', @TestBankedSRAMAndRegion);
   Run('boot sequences', @TestBootSequences);
   Run('Z80 PSG', @TestZ80PSG);
+  Run('shadow/highlight', @TestShadowHighlight);
+  Run('DMA stall', @TestDMAStall);
+  Run('damaged state', @TestDamagedState);
+  Run('interrupt program', @TestInterruptProgram);
   Run('save state', @TestSaveState);
   if Failures = 0 then WriteLn(Format('runtests: all %d checks passed', [Checks]))
   else

@@ -121,7 +121,8 @@ begin
     Delta := Next - FAudioTime;
     FAreaLeft := FAreaLeft + (FFMLeft + FPSG) * Delta;
     FAreaRight := FAreaRight + (FFMRight + FPSG) * Delta;
-    if Delta >= 7 then FMAdvanceBusy(FM, Delta div 7);
+    if Next div 7 > FAudioTime div 7 then
+      FMAdvanceBusy(FM, Next div 7 - FAudioTime div 7);
     FAudioTime := Next;
     if Next = FNextFM then
     begin

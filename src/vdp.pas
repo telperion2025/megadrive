@@ -39,6 +39,7 @@ type
     FControlAddress, FControlCode: Cardinal;
     FControlPending, FDMAFillPending: Boolean;
     FReadBuffer: Word;
+    FStall: Int64;
     FLine, FLineCycle: Integer;
     FHIntCounter: Integer;
     FVIntPending, FHIntPending: Boolean;
@@ -47,7 +48,7 @@ type
     FWidth, FHeight, FLines: Integer;
     FPalette: array[0..63] of LongWord;
     FPlaneLow, FPlaneHigh, FSpriteLow, FSpriteHigh: array[0..VDP_MAX_WIDTH - 1] of Byte;
-    FSpriteOccupied: array[0..VDP_MAX_WIDTH - 1] of Boolean;
+    FSpriteOccupied, FPlanePriority: array[0..VDP_MAX_WIDTH - 1] of Boolean;
     FSpriteIndices: array[0..79] of Byte;
     FSpriteCount: Integer;
     procedure UpdatePalette(Index: Integer);
@@ -57,6 +58,7 @@ type
     procedure LoadReadBuffer;
     function DMALength: Cardinal;
     procedure StartDMA;
+    procedure ChargeDMA(Slots: Cardinal);
     procedure FinishDMA(SourceWord: Cardinal);
     procedure MemoryDMA;
     procedure CopyDMA;
@@ -78,6 +80,7 @@ type
     procedure RenderLine(Y: Integer);
     procedure FinishLine;
     function MetadataColour(Metadata: Byte): LongWord;
+    function ShadowHighlightPixel(X, Background: Integer): LongWord;
   public
     VRAM: array[0..65535] of Byte;
     CRAM: array[0..63] of Word;
@@ -93,6 +96,8 @@ type
     function ReadHV: Word;
     procedure WriteData(Value: Word);
     procedure WriteControl(Value: Word);
+    { Master cycles the 68000 has lost to DMA since the last call. }
+    function TakeStall: Int64;
     procedure Advance(Cycles: Integer);
     function InterruptLevel: Integer;
     procedure Acknowledge(Level: Integer);
@@ -145,6 +150,7 @@ begin
   FControlPending := False;
   FDMAFillPending := False;
   FReadBuffer := 0;
+  FStall := 0;
   FLine := 0;
   FLineCycle := 0;
   MasterTime := 0;
@@ -273,6 +279,41 @@ begin
   if Result = 0 then Result := $10000;
 end;
 
+procedure TMegadriveVDP.ChargeDMA(Slots: Cardinal);
+var
+  Row, Cycle, Rate, Fit: Integer;
+begin
+  { Average access slots per line: few during active display, many in blanking. }
+  Row := FLine;
+  Cycle := FLineCycle;
+  while Slots > 0 do
+  begin
+    if (Row >= FHeight) or ((FRegs[1] and $40) = 0) then
+    begin
+      if FWidth = 320 then Rate := 205 else Rate := 167;
+    end
+    else if FWidth = 320 then Rate := 18
+    else Rate := 16;
+    Fit := (VDP_LINE_CYCLES - Cycle) * Rate div VDP_LINE_CYCLES;
+    if Slots <= Cardinal(Fit) then
+    begin
+      Inc(FStall, Int64(Slots) * VDP_LINE_CYCLES div Rate);
+      Break;
+    end;
+    Dec(Slots, Fit);
+    Inc(FStall, VDP_LINE_CYCLES - Cycle);
+    Cycle := 0;
+    Row := (Row + 1) mod FLines;
+  end;
+end;
+
+function TMegadriveVDP.TakeStall: Int64;
+begin
+  { Whole 68000 clocks. }
+  Result := (FStall + 6) div 7 * 7;
+  FStall := 0;
+end;
+
 procedure TMegadriveVDP.FinishDMA(SourceWord: Cardinal);
 begin
   { The length counts down to zero and the 16-bit source counter advances. }
@@ -290,6 +331,9 @@ var
   Value: Word;
 begin
   Count := DMALength;
+  { A VRAM word takes two access slots, a CRAM or VSRAM word one. }
+  if ((FControlCode shr 1) and 7) in [1, 2, 4] then ChargeDMA(Count)
+  else ChargeDMA(Count * 2);
   Source := (Cardinal(FRegs[23] and $7F) shl 17) or
     (Cardinal(FRegs[22]) shl 9) or (Cardinal(FRegs[21]) shl 1);
   FStatus := FStatus or VDP_STATUS_DMA;
@@ -526,6 +570,7 @@ begin
     TileY := PlaneY div 8;
     NameAddress := (PlaneAddress(Plane) + (TileY * PlaneWidthCells + TileX) * 2) and $FFFF;
     Pattern := (Word(VRAM[NameAddress]) shl 8) or VRAM[(NameAddress + 1) and $FFFF];
+    if (Pattern and $8000) <> 0 then FPlanePriority[X] := True;
     Metadata := TileMetadata(Pattern, PlaneX, PlaneY);
     if Metadata = 0 then Continue;
     if (Metadata and $40) <> 0 then FPlaneHigh[X] := Metadata
@@ -543,6 +588,7 @@ begin
     if not WindowActive(X, Y) then Continue;
     NameAddress := (PlaneAddress(2) + ((Y div 8) * WindowWidthCells + (X div 8)) * 2) and $FFFF;
     Pattern := (Word(VRAM[NameAddress]) shl 8) or VRAM[(NameAddress + 1) and $FFFF];
+    if (Pattern and $8000) <> 0 then FPlanePriority[X] := True;
     Metadata := TileMetadata(Pattern, X, Y);
     if Metadata = 0 then Continue;
     if (Metadata and $40) <> 0 then FPlaneHigh[X] := Metadata
@@ -674,6 +720,36 @@ begin
   Result := FPalette[Index];
 end;
 
+function TMegadriveVDP.ShadowHighlightPixel(X, Background: Integer): LongWord;
+var
+  Plane, Sprite: Byte;
+  Level: Integer;
+begin
+  Plane := FPlaneHigh[X];
+  if Plane = 0 then Plane := FPlaneLow[X];
+  if Plane = 0 then Plane := Background;
+  { 0 is shadow, 1 normal, 2 highlight. A priority tile of either plane lifts
+    the shadow, even through its transparent pixels. }
+  Level := Ord(FPlanePriority[X]);
+  Sprite := FSpriteHigh[X];
+  if (Sprite = 0) and (FPlaneHigh[X] = 0) then Sprite := FSpriteLow[X];
+  if Sprite <> 0 then
+    case Sprite and $3F of
+      $3E: Inc(Level);        { highlight operator: brightens what is behind }
+      $3F: Level := 0;        { shadow operator }
+    else
+      begin
+        Plane := Sprite;
+        if ((Sprite and $40) <> 0) or ((Sprite and $F) = $E) then Level := 1;
+      end;
+    end;
+  Result := MetadataColour(Plane);
+  case Level of
+    0: Result := $FF000000 or ((Result shr 1) and $7F7F7F);
+    2: Result := $FF000000 or (((Result shr 1) and $7F7F7F) + $808080);
+  end;
+end;
+
 procedure TMegadriveVDP.RenderLine(Y: Integer);
 var
   X, SourceY, Background: Integer;
@@ -687,6 +763,7 @@ begin
   FillChar(FSpriteLow, SizeOf(FSpriteLow), 0);
   FillChar(FSpriteHigh, SizeOf(FSpriteHigh), 0);
   FillChar(FSpriteOccupied, SizeOf(FSpriteOccupied), 0);
+  FillChar(FPlanePriority, SizeOf(FPlanePriority), 0);
   if (FRegs[1] and $40) <> 0 then
   begin
     RenderPlane(1, SourceY);
@@ -695,6 +772,13 @@ begin
     RenderSprites(SourceY);
   end;
   Background := FRegs[7] and $3F;
+  if (FRegs[12] and 8) <> 0 then
+  begin
+    for X := 0 to FWidth - 1 do
+      Pixels[Y * VDP_MAX_WIDTH + X] := ShadowHighlightPixel(X, Background);
+    FRendered := True;
+    Exit;
+  end;
   for X := 0 to FWidth - 1 do
   begin
     PlaneMeta := FPlaneHigh[X];

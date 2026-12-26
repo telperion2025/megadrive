@@ -128,6 +128,8 @@ type
     LastCycles: Integer;
     LastTimelineCycles, LastBusCycles, LastInternalCycles, LastTimingDelta: Integer;
     CycleHook: TM68kCycleHook;
+    { Set where the bus drops the write half of TAS, as on the Mega Drive. }
+    TASWriteDisabled: Boolean;
     LastException: Integer;          { vector taken by the last Step, or 0 }
     { Print each exception taken (except interrupts and TRAPs) on stderr:
       step, vector, the instruction's PC, the new PC and the SR. }
@@ -1673,7 +1675,8 @@ var
             v := GetEA(e, 0);
             LogicFlags(v, 0);
             if e.Kind = ekMem then Idle(2);
-            SetEA(e, 0, v or $80);
+            if (e.Kind = ekMem) and TASWriteDisabled then Idle(4)
+            else SetEA(e, 0, v or $80);
             Exit;
           end;
           if not ModeOK(mode, reg, EA_DATA_ALT) then begin Illegal; Exit; end;
