@@ -1,0 +1,10 @@
+build/
+build/
+*.o
+*.ppu
+*.rst
+*.or
+*.exe
+*.sav
+*.sram
+*.mdstate

@@ -1,0 +1,88 @@
+Mega Drive Pascal emulator
+====================
+
+The original Mega Drive integration, frontend, and test fixtures are
+distributed under Apache License 2.0; see LICENSE. Third-party components
+retain their own licenses, reproduced in third_party/licenses/.
+
+Lisa emulator
+-------------
+Source: https://github.com/telperion2025/Lisa
+Copyright (c) 2026 telperion2025. MIT License; see Lisa-MIT.txt.
+
+Reused material:
+- src/m68k.pas: Motorola 68000 interpreter, adapted for the Mega Drive bus.
+- src/cycles68k.inc: generation output from the Lisa project's gen_cycles.c.
+- src/savestate.pas: state-stream model, with Mega Drive tags and errors.
+- src/sdl2lib.pas: dynamic SDL2 bindings, adapted for this frontend.
+- tests/cpuexc.pas and tests/cpuvec.pas: CPU exception/vector test runners.
+
+Modifications include Mega Drive memory mapping and interrupts, BCD routine
+integration, save-state sections, SDL library configuration, and build fixes.
+
+Musashi
+-------
+Source: https://github.com/kstenerud/Musashi
+Copyright (c) 1998-2001 Karl Stenerud. MIT License; see Musashi-MIT.txt.
+
+src/cycles68k.inc contains base opcode and exception timing tables generated
+from Musashi's 68000 tables by the Lisa project's gen_cycles.c. Musashi was
+also used as the reference for tests/cpuvec.pas differential verification.
+No Musashi C source is bundled in this repository.
+
+PaCifiST Atari ST emulator
+--------------------------
+Source: https://github.com/gidouin/pacifist-emulator
+Copyright (c) 1996-1998 the PaCifiST contributors. Apache License 2.0;
+see Apache-2.0.txt.
+
+src/m68k_bcd.pas is a Pascal translation of the packed-BCD arithmetic routines
+in i_maths.asm. The translation is gated to valid packed-BCD operands; the
+Lisa-derived implementation handles other inputs to preserve its established
+invalid-BCD behavior. This is a modified, architecture-independent Pascal
+implementation, not the original i386 assembly.
+
+RetroMul
+--------
+Source: https://github.com/HemulGM/RetroMul
+Copyright (c) 2026 HemulGM. MIT License; see RetroMul-MIT.txt.
+
+Hardware models and algorithms were adapted in:
+- src/cartridge.pas and src/mapper.pas
+- src/machine.pas
+- src/vdp.pas
+- src/input.pas and src/psg.pas
+- src/audio.pas
+- src/HW.Arithmetic.pas, src/HW.Sound.YamahaFM.pas, and src/HW.Sound.YM2612.pas
+- src/MD.Arithmetic.pas and src/MD.Z80.pas
+
+Modifications include Free Pascal compatibility, a smaller instruction-driven
+machine scheduler, save-state support, and Mega Drive test coverage.
+
+RetroTuneFPC
+------------
+Source: https://github.com/GuvaCode/RetroTuneFPC
+Copyright (c) 2026 Vadim Gunko. MIT License; see RetroTuneFPC-MIT.txt.
+
+The Z80 core and arithmetic support in src/MD.Z80.pas and src/MD.Arithmetic.pas,
+and Yamaha FM support in src/HW.Arithmetic.pas, src/HW.Sound.YamahaFM.pas, and
+src/HW.Sound.YM2612.pas were reused or adapted. Changes provide Free Pascal
+compatibility and Mega Drive bus/audio integration.
+
+trueLMAO
+--------
+Source: https://github.com/kirjavascript/trueLMAO
+Copyright (c) Kirjava. MIT License; see trueLMAO-MIT.txt.
+
+src/vdp.pas adapts tile, plane, sprite, palette, and register algorithms from
+the trueLMAO renderer, together with the RetroMul VDP model. The implementation
+is simplified and is not cycle-accurate; see docs/ACCURACY.md.
+
+SDL2
+----
+SDL2 is loaded dynamically from the host when windowed mode is requested. It is
+not bundled or statically linked. Headless builds and execution do not require
+SDL2. MEGADRIVE_SDL2 can override the library path.
+
+No commercial game ROMs, BIOS images, or other copyrighted game data are
+included in this project.
